@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
 export interface CatalogItem {
   code: string;
@@ -46,6 +46,18 @@ interface WholesalePosPdfPageProps {
     grandTotal: number;
     htmlInvoice: string;
   }) => Promise<void> | void;
+}
+
+interface BarcodeDetectorResultItem {
+  rawValue?: string;
+}
+
+interface BarcodeDetectorInstance {
+  detect: (source: HTMLVideoElement) => Promise<BarcodeDetectorResultItem[]>;
+}
+
+interface BarcodeDetectorConstructor {
+  new (options?: { formats?: string[] }): BarcodeDetectorInstance;
 }
 
 function escapeHtml(value: string | number): string {
@@ -168,51 +180,12 @@ export default function WholesalePosPdfPage({
   const [statusMessage, setStatusMessage] = useState<string>("");
   const [isSending, setIsSending] = useState(false);
 
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraError, setCameraError] = useState<string>("");
+
   const barcodeRef = useRef<HTMLInputElement | null>(null);
-
-  const handleSelectSavedCustomer = (id: string) => {
-    setSelectedSavedId(id);
-    const found = savedCustomers.find((c) => c.id === id);
-    if (found) {
-      setCustomerName(found.name);
-      setCustomerPhone(found.phone);
-      setCustomerAddress(found.address);
-      setSendTarget("saved_customer");
-    }
-  };
-
-  const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const text = await file.text();
-    const lines = text
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-
-    const parsed: BillLineItem[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      const cols = lines[i].split(",").map((c) => c.trim());
-      if (i === 0 && /code|barcode|item/i.test(cols[0] || "")) continue;
-      const code = cols[0] || `AUTO-${i + 1}`;
-      const name = cols[1] || `Item ${code}`;
-      const qty = Math.max(1, Number(cols[2] || 1));
-      const price = Math.max(0, Number(cols[3] || 0));
-      parsed.push({
-        id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
-        code,
-        name,
-        qty,
-        netPrice: price,
-        total: qty * price,
-      });
-    }
-
-    if (parsed.length > 0) {
-      setItems((prev) => [...prev, ...parsed]);
-      setStatusMessage(`${parsed.length} آئٹمز CSV سے بل میں شامل ہو گئیں۔`);
-    }
-  };
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
 
   const addItemToBill = (overrideCode?: string) => {
     const rawCode = (overrideCode ?? barcodeInput).trim();
@@ -232,12 +205,15 @@ export default function WholesalePosPdfPage({
       );
       if (existingIdx >= 0) {
         const updated = [...prev];
-        const nextQty = updated[existingIdx].qty + finalQty;
-        updated[existingIdx] = {
-          ...updated[existingIdx],
-          qty: nextQty,
-          total: nextQty * updated[existingIdx].netPrice,
-        };
+        const existingRow = updated[existingIdx];
+        if (existingRow) {
+          const nextQty = existingRow.qty + finalQty;
+          updated[existingIdx] = {
+            ...existingRow,
+            qty: nextQty,
+            total: nextQty * existingRow.netPrice,
+          };
+        }
         return updated;
       }
       return [
@@ -261,315 +237,48 @@ export default function WholesalePosPdfPage({
     barcodeRef.current?.focus();
   };
 
-  const subtotal = useMemo(() => items.reduce((sum, item) => sum + item.total, 0), [items]);
-  const grandTotal = subtotal;
-
-  const resolveRecipient = () => {
-    const saved = savedCustomers.find((c) => c.id === selectedSavedId);
-    if (sendTarget === "owner") {
-      return { name: storeName, phone: ownerPhone };
+  const stopCameraScanner = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
     }
-    if (sendTarget === "saved_customer" && saved) {
-      return { name: saved.name, phone: saved.phone };
-    }
-    return { name: customerName || "Customer", phone: customerPhone };
+    setCameraOpen(false);
   };
 
-  const handleCompleteAndSendPdf = async () => {
-    if (items.length === 0) {
-      setStatusMessage("پہلے کم از کم ایک پروڈکٹ اسکین یا ایڈ کریں۔");
-      return;
-    }
+  useEffect(() => {
+    if (!cameraOpen) return;
 
-    const recipient = resolveRecipient();
-    if (!recipient.phone.trim()) {
-      setStatusMessage("منتخب آپشن کے لیے موبائل نمبر موجود نہیں ہے۔");
-      return;
-    }
+    let cancelled = false;
+    let rafId = 0;
 
-    const invoiceDate = new Date().toLocaleDateString("en-GB");
-    const htmlInvoice = buildPdfInvoiceHtml({
-      storeName,
-      storeAddress,
-      storePhone,
-      invoiceNo,
-      invoiceDate,
-      customerName: customerName || recipient.name,
-      customerAddress,
-      items,
-      subtotal,
-      grandTotal,
-    });
+    const startCamera = async () => {
+      setCameraError("");
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          setCameraError("اس براؤزر میں کیمرہ سپورٹ دستیاب نہیں ہے۔");
+          return;
+        }
 
-    setIsSending(true);
-    try {
-      if (onSendWhatsappPdf) {
-        await onSendWhatsappPdf({
-          targetType: sendTarget,
-          recipientName: recipient.name,
-          recipientPhone: recipient.phone.trim(),
-          invoiceNo,
-          invoiceDate,
-          customerName: customerName || recipient.name,
-          customerPhone,
-          customerAddress,
-          items,
-          subtotal,
-          grandTotal,
-          htmlInvoice,
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" } },
+          audio: false,
         });
-      }
-      setStatusMessage(`PDF بل ${recipient.name} (${recipient.phone.trim()}) کے واٹس ایپ کے لیے تیار/ارسال ہو گیا۔`);
-    } catch {
-      setStatusMessage("PDF / WhatsApp بھیجنے میں مسئلہ آیا، دوبارہ کوشش کریں۔");
-    } finally {
-      setIsSending(false);
-    }
-  };
 
-  return (
-    <div style={{ maxWidth: 520, margin: "0 auto", padding: 16, fontFamily: "sans-serif" }}>
-      <div style={{ borderBottom: "1px solid #e5e7eb", paddingBottom: 12, marginBottom: 14 }}>
-        <h2 style={{ margin: 0, fontSize: 20 }}>{storeName}</h2>
-        <p style={{ margin: "4px 0", fontSize: 13, color: "#4b5563" }}>
-          {storeAddress} | Ph: {storePhone}
-        </p>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 8 }}>
-          <span style={{ fontWeight: 700, color: "#2563eb" }}>Invoice No: {invoiceNo}</span>
-          <label style={{ fontSize: 12 }}>
-            Attendant/Operator:{" "}
-            <input
-              value={attendant}
-              onChange={(e) => setAttendant(e.target.value)}
-              style={{ border: "1px solid #d1d5db", borderRadius: 4, padding: "4px 8px", width: 130 }}
-            />
-          </label>
-        </div>
-      </div>
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
 
-      {/* Bulk CSV / Excel File Import */}
-      <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, padding: 12, marginBottom: 14, background: "#fafafa" }}>
-        <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 8 }}>
-          Bulk CSV / Excel File Import:
-        </div>
-        <input type="file" accept=".csv,.txt" onChange={handleCsvUpload} />
-      </div>
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
+        }
 
-      {/* Customer Details + Already Saved Customer */}
-      <div style={{ background: "#f3f4f6", borderRadius: 8, padding: 12, marginBottom: 14 }}>
-        <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 8 }}>Customer Details:</div>
+        const DetectorCtor = (
+          window as unknown as { BarcodeDetector?: BarcodeDetectorConstructor }
+        ).BarcodeDetector;
 
-        {savedCustomers.length > 0 && (
-          <select
-            value={selectedSavedId}
-            onChange={(e) => handleSelectSavedCustomer(e.target.value)}
-            style={{ width: "100%", padding: 8, borderRadius: 6, border: "1px solid #d1d5db", marginBottom: 8, background: "#fff" }}
-          >
-            <option value="">-- Already Saved Customer Select کریں --</option>
-            {savedCustomers.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} ({c.phone})
-              </option>
-            ))}
-          </select>
-        )}
-
-        <input
-          placeholder="Customer Name..."
-          value={customerName}
-          onChange={(e) => setCustomerName(e.target.value)}
-          style={{ width: "100%", padding: 8, borderRadius: 6, border: "1px solid #d1d5db", marginBottom: 8, background: "#fff" }}
-        />
-        <input
-          placeholder="Mobile Number..."
-          value={customerPhone}
-          onChange={(e) => setCustomerPhone(e.target.value)}
-          style={{ width: "100%", padding: 8, borderRadius: 6, border: "1px solid #d1d5db", marginBottom: 8, background: "#fff" }}
-        />
-        <input
-          placeholder="Address / Area..."
-          value={customerAddress}
-          onChange={(e) => setCustomerAddress(e.target.value)}
-          style={{ width: "100%", padding: 8, borderRadius: 6, border: "1px solid #d1d5db", background: "#fff" }}
-        />
-      </div>
-
-      {/* Barcode Scan / Manual Entry (No Camera) */}
-      <div style={{ marginBottom: 14 }}>
-        <input
-          ref={barcodeRef}
-          placeholder="Scan Barcode (Leave blank for Auto)..."
-          value={barcodeInput}
-          onChange={(e) => setBarcodeInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              addItemToBill(barcodeInput);
-            }
-          }}
-          style={{ width: "100%", padding: 10, borderRadius: 6, border: "1.5px solid #111827", marginBottom: 8 }}
-        />
-
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 110px 75px", gap: 8, marginBottom: 8 }}>
-          <input
-            placeholder="Item Name (Optional)..."
-            value={itemNameInput}
-            onChange={(e) => setItemNameInput(e.target.value)}
-            style={{ padding: 8, borderRadius: 6, border: "1px solid #d1d5db" }}
-          />
-          <input
-            type="number"
-            placeholder="Price (Rs)"
-            value={itemPriceInput}
-            onChange={(e) => setItemPriceInput(e.target.value)}
-            style={{ padding: 8, borderRadius: 6, border: "1px solid #d1d5db" }}
-          />
-          <input
-            type="number"
-            min={1}
-            placeholder="Qty"
-            value={itemQtyInput}
-            onChange={(e) => setItemQtyInput(e.target.value)}
-            style={{ padding: 8, borderRadius: 6, border: "1px solid #d1d5db" }}
-          />
-        </div>
-
-        <button
-          type="button"
-          onClick={() => addItemToBill()}
-          style={{
-            background: "#16a34a",
-            color: "#fff",
-            border: "none",
-            borderRadius: 6,
-            padding: "9px 16px",
-            fontWeight: 700,
-            cursor: "pointer",
-          }}
-        >
-          + Add Item
-        </button>
-      </div>
-
-      {/* Items Table */}
-      <div style={{ overflowX: "auto", marginBottom: 14 }}>
-        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
-          <thead>
-            <tr style={{ background: "#2563eb", color: "#fff" }}>
-              <th style={{ padding: 8, textAlign: "left" }}>Code / Barcode</th>
-              <th style={{ padding: 8, textAlign: "left" }}>Product Description</th>
-              <th style={{ padding: 8, textAlign: "center" }}>Qty</th>
-              <th style={{ padding: 8, textAlign: "right" }}>Price (Rs)</th>
-              <th style={{ padding: 8, textAlign: "right" }}>Total</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.length === 0 ? (
-              <tr>
-                <td colSpan={5} style={{ padding: 14, textAlign: "center", color: "#6b7280" }} dir="rtl">
-                  کوئی آئٹم ایڈ نہیں ہوئی۔ بارکوڈ اسکین کریں یا نام اور قیمت درج کر کے ایڈ کریں۔
-                </td>
-              </tr>
-            ) : (
-              items.map((item) => (
-                <tr key={item.id} style={{ borderBottom: "1px solid #e5e7eb" }}>
-                  <td style={{ padding: 8 }}>{item.code}</td>
-                  <td style={{ padding: 8 }}>{item.name}</td>
-                  <td style={{ padding: 8, textAlign: "center" }}>{item.qty}</td>
-                  <td style={{ padding: 8, textAlign: "right" }}>{item.netPrice.toFixed(2)}</td>
-                  <td style={{ padding: 8, textAlign: "right" }}>{item.total.toFixed(2)}</td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      {/* Totals + 3 WhatsApp PDF Options */}
-      <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, padding: 12 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
-          <span>Subtotal:</span>
-          <strong>Rs. {subtotal.toFixed(2)}</strong>
-        </div>
-        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12, fontSize: 16 }}>
-          <strong>Grand Total:</strong>
-          <strong style={{ color: "#16a34a" }}>Rs. {grandTotal.toFixed(2)}</strong>
-        </div>
-
-        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>
-          WhatsApp PDF کس کو بھیجنا ہے؟
-        </div>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6, marginBottom: 12, fontSize: 12 }}>
-          <button
-            type="button"
-            onClick={() => setSendTarget("customer")}
-            style={{
-              padding: "8px 6px",
-              borderRadius: 6,
-              border: sendTarget === "customer" ? "2px solid #2563eb" : "1px solid #d1d5db",
-              background: sendTarget === "customer" ? "#eff6ff" : "#fff",
-              fontWeight: 700,
-              cursor: "pointer",
-            }}
-          >
-            Customer
-          </button>
-          <button
-            type="button"
-            onClick={() => setSendTarget("owner")}
-            style={{
-              padding: "8px 6px",
-              borderRadius: 6,
-              border: sendTarget === "owner" ? "2px solid #2563eb" : "1px solid #d1d5db",
-              background: sendTarget === "owner" ? "#eff6ff" : "#fff",
-              fontWeight: 700,
-              cursor: "pointer",
-            }}
-          >
-            Owner
-          </button>
-          <button
-            type="button"
-            onClick={() => setSendTarget("saved_customer")}
-            style={{
-              padding: "8px 6px",
-              borderRadius: 6,
-              border: sendTarget === "saved_customer" ? "2px solid #2563eb" : "1px solid #d1d5db",
-              background: sendTarget === "saved_customer" ? "#eff6ff" : "#fff",
-              fontWeight: 700,
-              cursor: "pointer",
-            }}
-          >
-            Saved Customer
-          </button>
-        </div>
-
-        <button
-          type="button"
-          disabled={isSending}
-          onClick={handleCompleteAndSendPdf}
-          style={{
-            width: "100%",
-            background: "#2563eb",
-            color: "#fff",
-            border: "none",
-            borderRadius: 8,
-            padding: "12px 14px",
-            fontWeight: 700,
-            fontSize: 15,
-            cursor: "pointer",
-          }}
-        >
-          {isSending ? "Generating PDF & Sending..." : "Complete Checkout & Send PDF"}
-        </button>
-
-        {statusMessage && (
-          <div style={{ marginTop: 10, fontSize: 13, color: "#1f2937", fontWeight: 600 }} dir="rtl">
-            {statusMessage}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
+        if (!DetectorCtor) {
+          setCameraError(
+            "کیمرہ آن ہے؛ اس براؤزر میں آٹو QR/بارکوڈ ڈیٹیکٹر نہیں ہے، کوڈ دیکھ کر نیچے خانے میں لکھیں یا ایڈ کریں
