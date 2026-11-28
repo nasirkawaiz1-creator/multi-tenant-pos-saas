@@ -281,4 +281,187 @@ export default function WholesalePosPdfPage({
 
         if (!DetectorCtor) {
           setCameraError(
-            "کیمرہ آن ہے؛ اس براؤزر میں آٹو QR/بارکوڈ ڈیٹیکٹر نہیں ہے، کوڈ دیکھ کر نیچے خانے میں لکھیں یا ایڈ کریں
+            "کیمرہ آن ہے؛ اس براؤزر میں آٹو QR/بارکوڈ ڈیٹیکٹر نہیں ہے، کوڈ دیکھ کر نیچے خانے میں لکھیں یا ایڈ کریں۔"
+          );
+          return;
+        }
+
+        const detector = new DetectorCtor({
+          formats: ["qr_code", "code_128", "code_39", "ean_13", "ean_8", "upc_a", "upc_e"],
+        });
+
+        const scanLoop = async () => {
+          if (cancelled || !videoRef.current) return;
+          if (videoRef.current.readyState >= 2) {
+            try {
+              const results = await detector.detect(videoRef.current);
+              const detectedCode = results.find((r) => Boolean(r.rawValue?.trim()))?.rawValue?.trim();
+              if (detectedCode) {
+                setBarcodeInput(detectedCode);
+                addItemToBill(detectedCode);
+                stopCameraScanner();
+                return;
+              }
+            } catch {
+              // اگلے فریم میں دوبارہ کوشش
+            }
+          }
+          rafId = window.requestAnimationFrame(scanLoop);
+        };
+
+        rafId = window.requestAnimationFrame(scanLoop);
+      } catch {
+        setCameraError("کیمرہ کھولنے کی اجازت نہیں ملی یا کیمرہ دستیاب نہیں ہے۔");
+      }
+    };
+
+    startCamera();
+
+    return () => {
+      cancelled = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cameraOpen]);
+
+  const handleSelectSavedCustomer = (id: string) => {
+    setSelectedSavedId(id);
+    const found = savedCustomers.find((c) => c.id === id);
+    if (found) {
+      setCustomerName(found.name);
+      setCustomerPhone(found.phone);
+      setCustomerAddress(found.address);
+      setSendTarget("saved_customer");
+    }
+  };
+
+  const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    const lines = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const parsed: BillLineItem[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line) continue;
+      const cols = line.split(",").map((c) => c.trim());
+      if (i === 0 && /code|barcode|item/i.test(cols[0] || "")) continue;
+      const code = cols[0] || `AUTO-${i + 1}`;
+      const name = cols[1] || `Item ${code}`;
+      const qty = Math.max(1, Number(cols[2] || 1));
+      const price = Math.max(0, Number(cols[3] || 0));
+      parsed.push({
+        id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+        code,
+        name,
+        qty,
+        netPrice: price,
+        total: qty * price,
+      });
+    }
+
+    if (parsed.length > 0) {
+      setItems((prev) => [...prev, ...parsed]);
+      setStatusMessage(`${parsed.length} آئٹمز CSV سے بل میں شامل ہو گئیں۔`);
+    }
+  };
+
+  const subtotal = useMemo(() => items.reduce((sum, item) => sum + item.total, 0), [items]);
+  const grandTotal = subtotal;
+
+  const resolveRecipient = () => {
+    const saved = savedCustomers.find((c) => c.id === selectedSavedId);
+    if (sendTarget === "owner") {
+      return { name: storeName, phone: ownerPhone };
+    }
+    if (sendTarget === "saved_customer" && saved) {
+      return { name: saved.name, phone: saved.phone };
+    }
+    return { name: customerName || "Customer", phone: customerPhone };
+  };
+
+  const handleCompleteAndSendPdf = async () => {
+    if (items.length === 0) {
+      setStatusMessage("پہلے کم از کم ایک پروڈکٹ اسکین یا ایڈ کریں۔");
+      return;
+    }
+
+    const recipient = resolveRecipient();
+    if (!recipient.phone.trim()) {
+      setStatusMessage("منتخب آپشن کے لیے موبائل نمبر موجود نہیں ہے۔");
+      return;
+    }
+
+    const invoiceDate = new Date().toLocaleDateString("en-GB");
+    const htmlInvoice = buildPdfInvoiceHtml({
+      storeName,
+      storeAddress,
+      storePhone,
+      invoiceNo,
+      invoiceDate,
+      customerName: customerName || recipient.name,
+      customerAddress,
+      items,
+      subtotal,
+      grandTotal,
+    });
+
+    setIsSending(true);
+    try {
+      if (onSendWhatsappPdf) {
+        await onSendWhatsappPdf({
+          targetType: sendTarget,
+          recipientName: recipient.name,
+          recipientPhone: recipient.phone.trim(),
+          invoiceNo,
+          invoiceDate,
+          customerName: customerName || recipient.name,
+          customerPhone,
+          customerAddress,
+          items,
+          subtotal,
+          grandTotal,
+          htmlInvoice,
+        });
+      }
+      setStatusMessage(
+        `PDF بل ${recipient.name} (${recipient.phone.trim()}) کے واٹس ایپ کے لیے تیار/ارسال ہو گیا۔`
+      );
+    } catch {
+      setStatusMessage("PDF / WhatsApp بھیجنے میں مسئلہ آیا، دوبارہ کوشش کریں۔");
+    } finally {
+      setIsSending(false);
+    }
+  };
+
+  return (
+    <div style={{ maxWidth: 520, margin: "0 auto", padding: 16, fontFamily: "sans-serif" }}>
+      <div style={{ borderBottom: "1px solid #e5e7eb", paddingBottom: 12, marginBottom: 14 }}>
+        <h2 style={{ margin: 0, fontSize: 20 }}>{storeName}</h2>
+        <p style={{ margin: "4px 0", fontSize: 13, color: "#4b5563" }}>
+          {storeAddress} | Ph: {storePhone}
+        </p>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+            marginTop: 8,
+          }}
+        >
+          <span style={{ fontWeight: 700, color: "#2563eb" }}>Invoice No: {invoiceNo}</span>
+          <label style={{ fontSize: 12 }}>
+            Attendant/Operator:{" "}
+            <input
+              value={attendant}
+              onChange={(e) => setAttendant(e.target.value)}
+              style={{ border: "1px solid #d1d5db
