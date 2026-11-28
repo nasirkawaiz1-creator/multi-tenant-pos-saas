@@ -464,4 +464,326 @@ export default function WholesalePosPdfPage({
             <input
               value={attendant}
               onChange={(e) => setAttendant(e.target.value)}
-              style={{ border: "1px solid #d1d5db
+              style={{ border: "1px solid #d1d5db", borderRadius: 4, padding: "4px 8px", width: 130 }}
+            />
+          </label>
+        </div>
+      </div>
+
+      {/* Bulk CSV / Excel File Import */}
+      <div
+        style={{
+          border: "1px solid #e5e7eb",
+          borderRadius: 8,
+          padding: 12,
+          marginBottom: 14,
+          background: "#fafafa",
+        }}
+      >
+        <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 8 }}>
+          Bulk CSV / Excel File Import:
+        </div>
+        <input type="file" accept=".csv,.txt" onChange={handleCsvUpload} />
+      </div>
+
+      {/* Customer Details + Already Saved Customer */}
+      <div style={{ background: "#f3f4f6", borderRadius: 8, padding: 12, marginBottom: 14 }}>
+        <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 8 }}>Customer Details:</div>
+
+        {savedCustomers.length > 0 && (
+          <select
+            value={selectedSavedId}
+            onChange={(e) => handleSelectSavedCustomer(e.target.value)}
+            style={{
+              width: "100%",
+              padding: 8,
+              borderRadius: 6,
+              border: "1px solid #d1d5db",
+              marginBottom: 8,
+              background: "#fff",
+            }}
+          >
+            <option value="">-- Already Saved Customer Select کریں --</option>
+            {savedCustomers.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name} ({c.phone})
+              </option>
+            ))}
+          </select>
+        )}
+
+        <input
+          placeholder="Customer Name..."
+          value={customerName}
+          onChange={(e) => setCustomerName(e.target.value)}
+          style={{
+            width: "100%",
+            padding: 8,
+            borderRadius: 6,
+            border: "1px solid #d1d5db",
+            marginBottom: 8,
+            background: "#fff",
+          }}
+        />
+        <input
+          placeholder="Mobile Number..."
+          value={customerPhone}
+          onChange={(e) => setCustomerPhone(e.target.value)}
+          style={{
+            width: "100%",
+            padding: 8,
+            borderRadius: 6,
+            border: "1px solid #d1d5db",
+            marginBottom: 8,
+            background: "#fff",
+          }}
+        />
+        <input
+          placeholder="Address / Area..."
+          value={customerAddress}
+          onChange={(e) => setCustomerAddress(e.target.value)}
+          style={{
+            width: "100%",
+            padding: 8,
+            borderRadius: 6,
+            border: "1px solid #d1d5db",
+            background: "#fff",
+          }}
+        />
+      </div>
+
+      {/* Barcode / QR Scan + Camera Scanner + Manual Entry */}
+      <div style={{ marginBottom: 14 }}>
+        <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+          <input
+            ref={barcodeRef}
+            placeholder="Scan Barcode / QR (Leave blank for Auto)..."
+            value={barcodeInput}
+            onChange={(e) => setBarcodeInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                addItemToBill(barcodeInput);
+              }
+            }}
+            style={{
+              flex: 1,
+              padding: 10,
+              borderRadius: 6,
+              border: "1.5px solid #111827",
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => (cameraOpen ? stopCameraScanner() : setCameraOpen(true))}
+            style={{
+              background: cameraOpen ? "#dc2626" : "#0f172a",
+              color: "#fff",
+              border: "none",
+              borderRadius: 6,
+              padding: "0 12px",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {cameraOpen ? "Stop Camera" : "Scan QR / Camera"}
+          </button>
+        </div>
+
+        {cameraOpen && (
+          <div
+            style={{
+              border: "1px solid #cbd5e1",
+              borderRadius: 8,
+              padding: 8,
+              marginBottom: 8,
+              background: "#0f172a",
+              color: "#fff",
+            }}
+          >
+            <video
+              ref={videoRef}
+              playsInline
+              muted
+              style={{ width: "100%", maxHeight: 220, borderRadius: 6, objectFit: "cover" }}
+            />
+            {cameraError && (
+              <div style={{ marginTop: 6, fontSize: 12, color: "#fde047" }} dir="rtl">
+                {cameraError}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 110px 75px", gap: 8, marginBottom: 8 }}>
+          <input
+            placeholder="Item Name (Optional)..."
+            value={itemNameInput}
+            onChange={(e) => setItemNameInput(e.target.value)}
+            style={{ padding: 8, borderRadius: 6, border: "1px solid #d1d5db" }}
+          />
+          <input
+            type="number"
+            placeholder="Price (Rs)"
+            value={itemPriceInput}
+            onChange={(e) => setItemPriceInput(e.target.value)}
+            style={{ padding: 8, borderRadius: 6, border: "1px solid #d1d5db" }}
+          />
+          <input
+            type="number"
+            min={1}
+            placeholder="Qty"
+            value={itemQtyInput}
+            onChange={(e) => setItemQtyInput(e.target.value)}
+            style={{ padding: 8, borderRadius: 6, border: "1px solid #d1d5db" }}
+          />
+        </div>
+
+        <button
+          type="button"
+          onClick={() => addItemToBill()}
+          style={{
+            background: "#16a34a",
+            color: "#fff",
+            border: "none",
+            borderRadius: 6,
+            padding: "9px 16px",
+            fontWeight: 700,
+            cursor: "pointer",
+          }}
+        >
+          + Add Item
+        </button>
+      </div>
+
+      {/* Items Table */}
+      <div style={{ overflowX: "auto", marginBottom: 14 }}>
+        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+          <thead>
+            <tr style={{ background: "#2563eb", color: "#fff" }}>
+              <th style={{ padding: 8, textAlign: "left" }}>Code / Barcode</th>
+              <th style={{ padding: 8, textAlign: "left" }}>Product Description</th>
+              <th style={{ padding: 8, textAlign: "center" }}>Qty</th>
+              <th style={{ padding: 8, textAlign: "right" }}>Price (Rs)</th>
+              <th style={{ padding: 8, textAlign: "right" }}>Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.length === 0 ? (
+              <tr>
+                <td colSpan={5} style={{ padding: 14, textAlign: "center", color: "#6b7280" }} dir="rtl">
+                  کوئی آئٹم ایڈ نہیں ہوئی۔ بارکوڈ/QR اسکین کریں یا نام اور قیمت درج کر کے ایڈ کریں۔
+                </td>
+              </tr>
+            ) : (
+              items.map((item) => (
+                <tr key={item.id} style={{ borderBottom: "1px solid #e5e7eb" }}>
+                  <td style={{ padding: 8 }}>{item.code}</td>
+                  <td style={{ padding: 8 }}>{item.name}</td>
+                  <td style={{ padding: 8, textAlign: "center" }}>{item.qty}</td>
+                  <td style={{ padding: 8, textAlign: "right" }}>{item.netPrice.toFixed(2)}</td>
+                  <td style={{ padding: 8, textAlign: "right" }}>{item.total.toFixed(2)}</td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Totals + 3 WhatsApp PDF Options */}
+      <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, padding: 12 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+          <span>Subtotal:</span>
+          <strong>Rs. {subtotal.toFixed(2)}</strong>
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12, fontSize: 16 }}>
+          <strong>Grand Total:</strong>
+          <strong style={{ color: "#16a34a" }}>Rs. {grandTotal.toFixed(2)}</strong>
+        </div>
+
+        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>
+          WhatsApp PDF کس کو بھیجنا ہے؟
+        </div>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "1fr 1fr 1fr",
+            gap: 6,
+            marginBottom: 12,
+            fontSize: 12,
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setSendTarget("customer")}
+            style={{
+              padding: "8px 6px",
+              borderRadius: 6,
+              border: sendTarget === "customer" ? "2px solid #2563eb" : "1px solid #d1d5db",
+              background: sendTarget === "customer" ? "#eff6ff" : "#fff",
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            Customer
+          </button>
+          <button
+            type="button"
+            onClick={() => setSendTarget("owner")}
+            style={{
+              padding: "8px 6px",
+              borderRadius: 6,
+              border: sendTarget === "owner" ? "2px solid #2563eb" : "1px solid #d1d5db",
+              background: sendTarget === "owner" ? "#eff6ff" : "#fff",
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            Owner
+          </button>
+          <button
+            type="button"
+            onClick={() => setSendTarget("saved_customer")}
+            style={{
+              padding: "8px 6px",
+              borderRadius: 6,
+              border: sendTarget === "saved_customer" ? "2px solid #2563eb" : "1px solid #d1d5db",
+              background: sendTarget === "saved_customer" ? "#eff6ff" : "#fff",
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            Saved Customer
+          </button>
+        </div>
+
+        <button
+          type="button"
+          disabled={isSending}
+          onClick={handleCompleteAndSendPdf}
+          style={{
+            width: "100%",
+            background: "#2563eb",
+            color: "#fff",
+            border: "none",
+            borderRadius: 8,
+            padding: "12px 14px",
+            fontWeight: 700,
+            fontSize: 15,
+            cursor: "pointer",
+          }}
+        >
+          {isSending ? "Generating PDF & Sending..." : "Complete Checkout & Send PDF"}
+        </button>
+
+        {statusMessage && (
+          <div style={{ marginTop: 10, fontSize: 13, color: "#1f2937", fontWeight: 600 }} dir="rtl">
+            {statusMessage}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
