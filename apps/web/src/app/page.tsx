@@ -41,6 +41,18 @@ interface BillItem {
   total: number;
 }
 
+interface SavedCatalogProduct {
+  barcode: string;
+  name: string;
+  price: number;
+}
+
+interface SavedCustomerRecord {
+  name: string;
+  phone: string;
+  address: string;
+}
+
 interface SpeechRecognitionLike {
   lang: string;
   interimResults: boolean;
@@ -60,6 +72,8 @@ type BarcodeDetectorCtor = new (options?: { formats?: string[] }) => BarcodeDete
 
 const INVOICE_KEY = "pos:nextInvoiceNo";
 const INVOICE_SEED = 17;
+const CATALOG_PREFIX = "pos:catalog:";
+const CUSTOMERS_PREFIX = "pos:customers:";
 
 function readNextInvoice(): number {
   try {
@@ -87,6 +101,83 @@ function cleanPhoneDigits(phone: string): string {
   return digits;
 }
 
+function getStoreScopeSlug(storeName: string, storePhone: string): string {
+  return `${storeName || 'default'}:${storePhone || 'default'}`
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9:_-]+/g, '_');
+}
+
+function getCatalogStorageKey(storeName: string, storePhone: string): string {
+  return `${CATALOG_PREFIX}${getStoreScopeSlug(storeName, storePhone)}`;
+}
+
+function getCustomersStorageKey(storeName: string, storePhone: string): string {
+  return `${CUSTOMERS_PREFIX}${getStoreScopeSlug(storeName, storePhone)}`;
+}
+
+function loadStoreCatalog(storageKey: string): Record<string, SavedCatalogProduct> {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, SavedCatalogProduct>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveCatalogProduct(
+  storageKey: string,
+  item: { barcode: string; name: string; price: number }
+): void {
+  const code = item.barcode.trim();
+  const cleanName = item.name.trim();
+  if (!code || !cleanName) return;
+  try {
+    const current = loadStoreCatalog(storageKey);
+    const key = code.toLowerCase();
+    current[key] = {
+      barcode: code,
+      name: cleanName,
+      price: item.price > 0 ? item.price : (current[key]?.price ?? 0),
+    };
+    localStorage.setItem(storageKey, JSON.stringify(current));
+  } catch {}
+}
+
+function loadStoreCustomers(storageKey: string): Record<string, SavedCustomerRecord> {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, SavedCustomerRecord>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveCustomerRecord(
+  storageKey: string,
+  customer: { name: string; phone: string; address: string }
+): void {
+  const digits = cleanPhoneDigits(customer.phone);
+  const nameTrimmed = customer.name.trim();
+  const addressTrimmed = customer.address.trim();
+  if (!digits && !nameTrimmed) return;
+  try {
+    const current = loadStoreCustomers(storageKey);
+    const key = digits || nameTrimmed.toLowerCase();
+    const existing = current[key];
+    current[key] = {
+      name: nameTrimmed || existing?.name || '',
+      phone: customer.phone.trim() || existing?.phone || '',
+      address: addressTrimmed || existing?.address || '',
+    };
+    localStorage.setItem(storageKey, JSON.stringify(current));
+  } catch {}
+}
+
 export default function UniversalPOS() {
   const [storeInfo, setStoreInfo] = useState<StoreProfile>({
     name: '',
@@ -111,9 +202,57 @@ export default function UniversalPOS() {
   const [invoiceNo, setInvoiceNo] = useState<string>('local-17');
   const [orderComplete, setOrderComplete] = useState<boolean>(false);
 
+  const catalogStorageKey = getCatalogStorageKey(storeInfo.name, storeInfo.phone);
+  const customersStorageKey = getCustomersStorageKey(storeInfo.name, storeInfo.phone);
+  const activeCustomerPhone = (customerPhone || whatsappNumber).trim();
+
   useEffect(() => {
     setInvoiceNo(`local-${readNextInvoice()}`);
   }, []);
+
+  useEffect(() => {
+    if (customerPhone.trim()) {
+      setWhatsappNumber(customerPhone.trim());
+    }
+  }, [customerPhone]);
+
+  const handleCustomerPhoneChange = (value: string) => {
+    setCustomerPhone(value);
+    const digits = cleanPhoneDigits(value);
+    if (!digits) return;
+    const savedCustomers = loadStoreCustomers(customersStorageKey);
+    const match = savedCustomers[digits];
+    if (match) {
+      if (!customerName.trim() && match.name) {
+        setCustomerName(match.name);
+      }
+      if (!customerAddress.trim() && match.address) {
+        setCustomerAddress(match.address);
+      }
+    }
+  };
+
+  const applySavedProductByCode = (codeValue: string) => {
+    const cleanCode = codeValue.trim().toLowerCase();
+    if (!cleanCode) return;
+    const catalog = loadStoreCatalog(catalogStorageKey);
+    const found = catalog[cleanCode];
+    if (!found) return;
+    if (found.name) {
+      setItemName(found.name);
+    }
+    if (!price.trim() && found.price > 0) {
+      setPrice(String(found.price));
+    }
+    setToolMessage(`✅ محفوظ ریکارڈ سے نام مل گیا: ${found.name}`);
+  };
+
+  const handleBarcodeChange = (value: string) => {
+    setBarcode(value);
+    if (value.trim()) {
+      applySavedProductByCode(value);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -268,7 +407,16 @@ export default function UniversalPOS() {
               const found = (await detector.detect(videoRef.current)).find((r) => r.rawValue?.trim())?.rawValue?.trim();
               if (found) {
                 setBarcode(found);
-                setToolMessage(`📷 کوڈ اسکین ہوا: ${found} — اب قیمت درج کر کے ایڈ کریں۔`);
+                const saved = loadStoreCatalog(catalogStorageKey)[found.toLowerCase()];
+                if (saved?.name) {
+                  setItemName(saved.name);
+                  if (!price.trim() && saved.price > 0) {
+                    setPrice(String(saved.price));
+                  }
+                  setToolMessage(`📷 کوڈ اسکین ہوا: ${found} — محفوظ نام "${saved.name}" آ گیا۔`);
+                } else {
+                  setToolMessage(`📷 کوڈ اسکین ہوا: ${found} — اب نام اور قیمت درج کر کے ایڈ کریں۔`);
+                }
                 setCameraOpen(false);
                 priceRef.current?.focus();
                 return;
@@ -293,7 +441,7 @@ export default function UniversalPOS() {
       streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     };
-  }, [cameraOpen]);
+  }, [cameraOpen, catalogStorageKey, price]);
 
   const storeContactText = [
     storeInfo.details,
@@ -366,7 +514,6 @@ export default function UniversalPOS() {
     }
   };
 
-  // Shares the PDF via Web Share API; otherwise downloads it and opens WhatsApp with instructions.
   const sharePdf = async (title: string, phone: string) => {
     let file: File;
     try {
@@ -414,13 +561,22 @@ export default function UniversalPOS() {
       return;
     }
 
-    const finalBarcode = barcode.trim() !== '' ? barcode : `AUTO-${Math.floor(100000 + Math.random() * 900000)}`;
-    const finalName = itemName.trim() !== '' ? itemName : `Product (${finalBarcode})`;
+    const cleanCode = barcode.trim();
+    const finalBarcode = cleanCode !== '' ? cleanCode : `AUTO-${Math.floor(100000 + Math.random() * 900000)}`;
+    const finalName = itemName.trim() !== '' ? itemName.trim() : `Product (${finalBarcode})`;
     const priceNum = parseFloat(price) || 0;
     const qtyNum = parseFloat(qty);
     if (!qtyNum || qtyNum <= 0) {
       alert('براہ کرم درست مقدار (Qty) درج کریں!');
       return;
+    }
+
+    if (cleanCode || itemName.trim()) {
+      saveCatalogProduct(catalogStorageKey, {
+        barcode: finalBarcode,
+        name: finalName,
+        price: priceNum,
+      });
     }
 
     const newItem: BillItem = {
@@ -448,6 +604,20 @@ export default function UniversalPOS() {
       return;
     }
 
+    for (const item of billItems) {
+      saveCatalogProduct(catalogStorageKey, {
+        barcode: item.barcode,
+        name: item.name,
+        price: item.price,
+      });
+    }
+
+    saveCustomerRecord(customersStorageKey, {
+      name: customerName,
+      phone: activeCustomerPhone,
+      address: customerAddress,
+    });
+
     const issuedInvoice = consumeInvoice();
     setInvoiceNo(issuedInvoice);
     setOrderComplete(true);
@@ -464,11 +634,20 @@ export default function UniversalPOS() {
   };
 
   const sendToWhatsApp = () => {
-    if (!whatsappNumber) {
-      alert('براہ کرم کسٹمر کا واٹس ایپ نمبر درج کریں!');
+    const targetPhone = activeCustomerPhone;
+    if (!targetPhone) {
+      alert('براہ کرم کسٹمر کا نمبر درج کریں!');
       return;
     }
-    void sharePdf(storeInfo.name || 'Store', cleanPhoneDigits(whatsappNumber));
+    saveCustomerRecord(customersStorageKey, {
+      name: customerName,
+      phone: targetPhone,
+      address: customerAddress,
+    });
+    const label = customerName.trim()
+      ? `${customerName.trim()} - ${storeInfo.name || 'Store'}`
+      : (storeInfo.name || 'Store');
+    void sharePdf(label, cleanPhoneDigits(targetPhone));
   };
 
   const sendToOwner = () => {
@@ -523,9 +702,9 @@ export default function UniversalPOS() {
               />
               <input
                 type="text"
-                placeholder="Mobile Number..."
+                placeholder="Mobile / WhatsApp Number..."
                 value={customerPhone}
-                onChange={(e) => setCustomerPhone(e.target.value)}
+                onChange={(e) => handleCustomerPhoneChange(e.target.value)}
                 style={{ flex: '1', padding: '8px', fontSize: '14px', borderRadius: '4px', border: '1px solid #ccc', minWidth: '180px' }}
               />
               <input
@@ -543,7 +722,7 @@ export default function UniversalPOS() {
               type="text"
               placeholder="Scan Barcode (Leave blank for Auto)..."
               value={barcode}
-              onChange={(e) => setBarcode(e.target.value)}
+              onChange={(e) => handleBarcodeChange(e.target.value)}
               style={{ flex: '1.5', padding: '10px', fontSize: '16px', borderRadius: '4px', border: '1px solid #ccc', minWidth: '200px' }}
               autoFocus
             />
@@ -688,6 +867,12 @@ export default function UniversalPOS() {
           </div>
           <div style={{ fontSize: '12px', color: '#555', marginBottom: '10px' }}>
             <span>Attendant/Billed By: <b>{attendantName}</b></span>
+            {customerName.trim() && (
+              <div style={{ marginTop: '4px' }}>
+                <span>Customer: <b>{customerName.trim()}</b></span>
+                {activeCustomerPhone && <span> ({activeCustomerPhone})</span>}
+              </div>
+            )}
           </div>
 
           <div style={{ borderTop: '1px solid #ddd', borderBottom: '1px solid #ddd', padding: '10px 0', marginBottom: '15px' }}>
@@ -722,7 +907,9 @@ export default function UniversalPOS() {
               onClick={sendToWhatsApp}
               style={{ width: '100%', padding: '12px', background: '#28a745', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '15px', fontWeight: 'bold', marginBottom: '8px' }}
             >
-              💬 Send Receipt to Customer
+              {activeCustomerPhone
+                ? `💬 Send PDF to ${customerName.trim() || 'Customer'} (${activeCustomerPhone})`
+                : '💬 Send PDF to Customer'}
             </button>
             <button
               onClick={sendToOwner}
