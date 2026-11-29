@@ -303,6 +303,9 @@ export default function DashboardPage() {
           <a href="/checkout" className="text-slate-600 hover:text-slate-900">
             Checkout
           </a>
+          <a href="/wholesale" className="text-slate-600 hover:text-slate-900">
+            Wholesale
+          </a>
         </nav>
       }
     >
@@ -341,6 +344,20 @@ export default function DashboardPage() {
             </CardHeader>
             <CardContent>
               <Button>Open Checkout →</Button>
+            </CardContent>
+          </Card>
+        </a>
+
+        <a href="/wholesale">
+          <Card className="transition-shadow hover:shadow-md">
+            <CardHeader>
+              <CardTitle>Wholesale PDF Bill</CardTitle>
+              <CardDescription>
+                Scan QR/barcode, voice item entry, PDF invoice and WhatsApp receipt.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <Button>Open Wholesale Bill →</Button>
             </CardContent>
           </Card>
         </a>
