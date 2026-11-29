@@ -514,25 +514,15 @@ export default function UniversalPOS() {
     }
   };
 
-  const sharePdf = async (title: string, phone: string) => {
-    let file: File;
-    try {
-      file = await generatePdfFile();
-    } catch {
-      alert('PDF بنانے میں مسئلہ آیا۔ دوبارہ کوشش کریں۔ / Could not generate the PDF.');
-      return;
-    }
-    const text = `${title} - Invoice #${invoiceNo} - Rs ${grandTotal.toFixed(2)}`;
-    const nav = navigator as Navigator & { canShare?: (d: ShareData) => boolean };
-    if (nav.share && nav.canShare && nav.canShare({ files: [file] })) {
-      try {
-        await nav.share({ files: [file], title, text });
-        setToolMessage('PDF shared.');
-        return;
-      } catch (err) {
-        if ((err as Error)?.name === 'AbortError') return;
-      }
-    }
+  const buildReceiptText = (heading: string) => {
+    const itemsText = billItems
+      .map((i) => `${i.name} (${i.price} x ${i.qty}) - Rs ${i.total.toFixed(2)}`)
+      .join('\n');
+    const ownerLine = storeInfo.adminPhone ? `\n\nOwner Contact: ${storeInfo.adminPhone}` : '';
+    return `*${heading}*\nInvoice: #${invoiceNo}\nAttendant: ${attendantName}\n\nItems:\n${itemsText}\n\n*Grand Total: Rs ${grandTotal.toFixed(2)}*${ownerLine}\n\nThank you for shopping with us!`;
+  };
+
+  const downloadFile = (file: File) => {
     const url = URL.createObjectURL(file);
     const a = document.createElement('a');
     a.href = url;
@@ -541,10 +531,19 @@ export default function UniversalPOS() {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
-    const msg = 'File sharing is not supported in this browser. The PDF was downloaded to your device; attach it manually in the WhatsApp chat that opens.\n\nاس براؤزر میں فائل شیئر نہیں ہو سکتی۔ PDF ڈاؤن لوڈ ہو گئی ہے، کھلنے والی واٹس ایپ چیٹ میں اسے خود اٹیچ کریں۔';
-    setToolMessage(msg);
-    alert(msg);
-    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, '_blank');
+  };
+
+  // One tap: open WhatsApp chat with the written receipt for this exact number
+  // (saved contact or not), and download the PDF bill. No share sheet, no prompts.
+  const sendReceipt = async (heading: string, phone: string) => {
+    // Open the chat first, synchronously, so the browser does not block the popup.
+    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(buildReceiptText(heading))}`, '_blank');
+    try {
+      downloadFile(await generatePdfFile());
+      setToolMessage(`WhatsApp chat opened for ${phone} with the receipt, and the PDF was downloaded. Attach the PDF in the chat to send it too.`);
+    } catch {
+      setToolMessage('Receipt opened in WhatsApp, but the PDF could not be generated. Use "PDF Bill" to retry.');
+    }
   };
 
   const handleCSVImport = (event: ChangeEvent<HTMLInputElement>) => {
@@ -647,7 +646,7 @@ export default function UniversalPOS() {
     const label = customerName.trim()
       ? `${customerName.trim()} - ${storeInfo.name || 'Store'}`
       : (storeInfo.name || 'Store');
-    void sharePdf(label, cleanPhoneDigits(targetPhone));
+    void sendReceipt(label, cleanPhoneDigits(targetPhone));
   };
 
   const sendToOwner = () => {
@@ -655,7 +654,7 @@ export default function UniversalPOS() {
       alert('اسٹور اونر کا واٹس ایپ نمبر پروفائل میں موجود نہیں ہے۔');
       return;
     }
-    void sharePdf(`Store Owner Copy - ${storeInfo.name || 'Store'}`, cleanPhoneDigits(storeInfo.adminPhone));
+    void sendReceipt(`Store Owner Copy - ${storeInfo.name || 'Store'}`, cleanPhoneDigits(storeInfo.adminPhone));
   };
 
   return (
@@ -908,14 +907,14 @@ export default function UniversalPOS() {
               style={{ width: '100%', padding: '12px', background: '#28a745', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '15px', fontWeight: 'bold', marginBottom: '8px' }}
             >
               {activeCustomerPhone
-                ? `💬 Send PDF to ${customerName.trim() || 'Customer'} (${activeCustomerPhone})`
-                : '💬 Send PDF to Customer'}
+                ? `💬 Send Receipt + PDF to ${customerName.trim() || 'Customer'} (${activeCustomerPhone})`
+                : '💬 Send Receipt + PDF to Customer'}
             </button>
             <button
               onClick={sendToOwner}
               style={{ width: '100%', padding: '12px', background: '#fff', color: '#28a745', border: '1px solid #28a745', borderRadius: '4px', cursor: 'pointer', fontSize: '15px', fontWeight: 'bold', marginBottom: '8px' }}
             >
-              📱 Send Copy to Store Owner {storeInfo.adminPhone ? `(${storeInfo.adminPhone})` : ''}
+              📱 Send Receipt + PDF to Store Owner {storeInfo.adminPhone ? `(${storeInfo.adminPhone})` : ''}
             </button>
             <button
               onClick={openPdfBill}
@@ -929,6 +928,11 @@ export default function UniversalPOS() {
             >
               🖨️ Print Receipt
             </button>
+            {toolMessage && (
+              <div dir="auto" style={{ fontSize: '13px', color: '#155724', background: '#d4edda', padding: '8px', borderRadius: '4px' }}>
+                {toolMessage}
+              </div>
+            )}
           </div>
 
           <button
