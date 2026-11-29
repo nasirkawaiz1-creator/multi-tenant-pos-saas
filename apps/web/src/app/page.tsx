@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, type ChangeEvent, type FormEvent } from 'react';
+import { useState, useEffect, useRef, type ChangeEvent, type FormEvent } from 'react';
+import { buildPdfInvoiceHtml } from './dashboard/WholesalePosPdfPage';
 
 interface StoreProfile {
   name: string;
@@ -16,6 +17,23 @@ interface BillItem {
   price: number;
   total: number;
 }
+
+interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+interface BarcodeDetectorLike {
+  detect: (source: HTMLVideoElement) => Promise<{ rawValue?: string }[]>;
+}
+type BarcodeDetectorCtor = new (options?: { formats?: string[] }) => BarcodeDetectorLike;
 
 const INVOICE_KEY = "pos:nextInvoiceNo";
 const INVOICE_SEED = 17;
@@ -66,6 +84,165 @@ export default function UniversalPOS() {
   useEffect(() => {
     setInvoiceNo(`local-${readNextInvoice()}`);
   }, []);
+
+  // Voice mic + camera/QR scan state
+  const [micListening, setMicListening] = useState<boolean>(false);
+  const [micLang, setMicLang] = useState<'ur-PK' | 'en-US'>('ur-PK');
+  const [toolMessage, setToolMessage] = useState<string>('');
+  const [cameraOpen, setCameraOpen] = useState<boolean>(false);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const priceRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {}
+    };
+  }, []);
+
+  const toggleMic = () => {
+    if (micListening) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {}
+      setMicListening(false);
+      return;
+    }
+    const win = window as unknown as {
+      SpeechRecognition?: SpeechRecognitionCtor;
+      webkitSpeechRecognition?: SpeechRecognitionCtor;
+    };
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setToolMessage('اس براؤزر میں مائیک سپورٹ نہیں ہے؛ براہِ راست ٹائپ کریں۔');
+      return;
+    }
+    const rec = new SpeechRec();
+    rec.lang = micLang;
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    rec.onresult = (event) => {
+      const spoken = event.results?.[0]?.[0]?.transcript?.trim() || '';
+      if (spoken) {
+        setItemName((prev) => (prev ? `${prev} ${spoken}`.trim() : spoken));
+        setToolMessage(`🎤 مائیک سے لکھا گیا: "${spoken}"`);
+      }
+    };
+    rec.onerror = () => {
+      setMicListening(false);
+      setToolMessage('مائیک سننے میں مسئلہ آیا، دوبارہ کوشش کریں۔');
+    };
+    rec.onend = () => setMicListening(false);
+    recognitionRef.current = rec;
+    setMicListening(true);
+    setToolMessage(micLang === 'ur-PK' ? '🎤 مائیک آن ہے — آئٹم کا نام بولیں...' : '🎤 Mic on — speak item name...');
+    try {
+      rec.start();
+    } catch {
+      setMicListening(false);
+      setToolMessage('مائیک شروع نہیں ہو سکا۔');
+    }
+  };
+
+  useEffect(() => {
+    if (!cameraOpen) return;
+    let cancelled = false;
+    let rafId = 0;
+
+    const start = async () => {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          setToolMessage('اس براؤزر میں کیمرہ سپورٹ دستیاب نہیں ہے۔');
+          return;
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
+        }
+        const Detector = (window as unknown as { BarcodeDetector?: BarcodeDetectorCtor }).BarcodeDetector;
+        if (!Detector) {
+          setToolMessage('کیمرہ آن ہے؛ اس براؤزر میں آٹو QR/بارکوڈ ڈیٹیکٹر نہیں ہے، کوڈ دیکھ کر خود لکھیں۔');
+          return;
+        }
+        const detector = new Detector({
+          formats: ['qr_code', 'code_128', 'code_39', 'ean_13', 'ean_8', 'upc_a', 'upc_e'],
+        });
+        const loop = async () => {
+          if (cancelled || !videoRef.current) return;
+          if (videoRef.current.readyState >= 2) {
+            try {
+              const found = (await detector.detect(videoRef.current)).find((r) => r.rawValue?.trim())?.rawValue?.trim();
+              if (found) {
+                setBarcode(found);
+                setToolMessage(`📷 کوڈ اسکین ہوا: ${found} — اب قیمت درج کر کے ایڈ کریں۔`);
+                setCameraOpen(false);
+                priceRef.current?.focus();
+                return;
+              }
+            } catch {
+              // try again on the next frame
+            }
+          }
+          rafId = window.requestAnimationFrame(loop);
+        };
+        rafId = window.requestAnimationFrame(loop);
+      } catch {
+        setToolMessage('کیمرہ کھولنے کی اجازت نہیں ملی یا کیمرہ دستیاب نہیں ہے۔');
+        setCameraOpen(false);
+      }
+    };
+    start();
+
+    return () => {
+      cancelled = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    };
+  }, [cameraOpen]);
+
+  const openPdfBill = () => {
+    const html = buildPdfInvoiceHtml({
+      storeName: storeInfo.name,
+      storeAddress: storeInfo.details,
+      storePhone: '03451523394',
+      invoiceNo: `#${invoiceNo}`,
+      invoiceDate: new Date().toLocaleDateString('en-GB'),
+      customerName: customerName || 'Customer',
+      customerAddress,
+      items: billItems.map((i) => ({
+        id: String(i.id),
+        code: i.barcode,
+        name: i.name,
+        qty: i.qty,
+        netPrice: i.price,
+        total: i.total,
+      })),
+      subtotal,
+      grandTotal,
+    });
+    const w = window.open('', '_blank');
+    if (!w) {
+      alert('پاپ اپ بلاک ہے؛ براہ کرم اجازت دیں۔');
+      return;
+    }
+    w.document.write(html);
+    w.document.close();
+    w.focus();
+    w.print(); // choose "Save as PDF" in the print dialog
+  };
 
   const handleCSVImport = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -213,14 +390,39 @@ export default function UniversalPOS() {
               style={{ flex: '1.5', padding: '10px', fontSize: '16px', borderRadius: '4px', border: '1px solid #ccc', minWidth: '200px' }}
               autoFocus
             />
+            <button
+              type="button"
+              onClick={() => setCameraOpen((v) => !v)}
+              style={{ padding: '10px 14px', background: cameraOpen ? '#dc3545' : '#343a40', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '14px', fontWeight: 'bold' }}
+            >
+              {cameraOpen ? '⏹ Stop Camera' : '📷 Scan QR / Camera'}
+            </button>
+            <div style={{ flex: '1.5', display: 'flex', gap: '4px', minWidth: '200px' }}>
+              <input
+                type="text"
+                placeholder="Item Name (Optional)..."
+                value={itemName}
+                onChange={(e) => setItemName(e.target.value)}
+                style={{ flex: 1, minWidth: 0, padding: '10px', fontSize: '16px', borderRadius: '4px', border: '1px solid #ccc' }}
+              />
+              <button
+                type="button"
+                onClick={() => setMicLang((p) => (p === 'ur-PK' ? 'en-US' : 'ur-PK'))}
+                style={{ padding: '0 8px', background: '#fff', border: '1px solid #ccc', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', fontWeight: 'bold' }}
+              >
+                {micLang === 'ur-PK' ? 'UR' : 'EN'}
+              </button>
+              <button
+                type="button"
+                onClick={toggleMic}
+                aria-label="Voice Mic"
+                style={{ padding: '0 10px', background: micListening ? '#fdecea' : '#fff', border: micListening ? '1px solid #dc3545' : '1px solid #ccc', borderRadius: '4px', cursor: 'pointer', fontSize: '16px' }}
+              >
+                {micListening ? '⏹' : '🎤'}
+              </button>
+            </div>
             <input
-              type="text"
-              placeholder="Item Name (Optional)..."
-              value={itemName}
-              onChange={(e) => setItemName(e.target.value)}
-              style={{ flex: '1.5', padding: '10px', fontSize: '16px', borderRadius: '4px', border: '1px solid #ccc', minWidth: '200px' }}
-            />
-            <input
+              ref={priceRef}
               type="number"
               placeholder="Price (Rs)"
               value={price}
@@ -234,6 +436,17 @@ export default function UniversalPOS() {
               + Add Item
             </button>
           </form>
+
+          {cameraOpen && (
+            <div style={{ background: '#0f172a', padding: '8px', borderRadius: '6px', marginBottom: '20px' }}>
+              <video ref={videoRef} playsInline muted style={{ width: '100%', maxHeight: '260px', borderRadius: '4px', objectFit: 'cover' }} />
+            </div>
+          )}
+          {toolMessage && (
+            <div dir="auto" style={{ background: '#fff8e1', border: '1px solid #ffe08a', padding: '8px 12px', borderRadius: '4px', marginBottom: '20px', fontSize: '14px' }}>
+              {toolMessage}
+            </div>
+          )}
 
           {/* Billing Table */}
           <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: '20px' }}>
@@ -351,6 +564,12 @@ export default function UniversalPOS() {
               style={{ width: '100%', padding: '12px', background: '#fff', color: '#28a745', border: '1px solid #28a745', borderRadius: '4px', cursor: 'pointer', fontSize: '15px', fontWeight: 'bold', marginBottom: '8px' }}
             >
               📱 Send Copy to Store Owner ({storeInfo.adminPhone})
+            </button>
+            <button
+              onClick={openPdfBill}
+              style={{ width: '100%', padding: '12px', background: '#6f42c1', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '15px', fontWeight: 'bold', marginBottom: '8px' }}
+            >
+              📄 PDF Bill (Save as PDF)
             </button>
             <button
               onClick={() => window.print()}
