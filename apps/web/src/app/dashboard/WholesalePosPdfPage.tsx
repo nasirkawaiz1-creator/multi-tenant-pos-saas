@@ -24,21 +24,7 @@ export interface SavedCustomer {
   address: string;
 }
 
-interface SpeechRecognitionLike {
-  lang: string;
-  interimResults: boolean;
-  maxAlternatives: number;
-  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-  onerror: (() => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-}
-
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
-
 interface WholesalePosPdfPageProps {
-  invoiceNo?: string;
   storeName?: string;
   storeAddress?: string;
   storePhone?: string;
@@ -82,7 +68,7 @@ function escapeHtml(value: string | number): string {
     .replace(/"/g, "&quot;");
 }
 
-function buildPdfInvoiceHtml(params: {
+export function buildPdfInvoiceHtml(params: {
   storeName: string;
   storeAddress: string;
   storePhone: string;
@@ -175,8 +161,8 @@ export default function WholesalePosPdfPage({
   catalog = [],
   savedCustomers = [],
   onSendWhatsappPdf,
-  invoiceNo = "#local-20",
 }: WholesalePosPdfPageProps) {
+  const [invoiceNo] = useState("#local-20");
   const [attendant, setAttendant] = useState(attendantName);
 
   const [selectedSavedId, setSelectedSavedId] = useState<string>("");
@@ -196,10 +182,6 @@ export default function WholesalePosPdfPage({
 
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState<string>("");
-
-  const [micListening, setMicListening] = useState(false);
-  const [micLang, setMicLang] = useState<"ur-PK" | "en-US">("ur-PK");
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
   const barcodeRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -253,64 +235,6 @@ export default function WholesalePosPdfPage({
     setItemQtyInput("1");
     setStatusMessage(`"${finalName}" بل میں شامل ہو گئی۔`);
     barcodeRef.current?.focus();
-  };
-
-  useEffect(() => {
-    return () => {
-      try {
-        recognitionRef.current?.stop();
-      } catch {}
-    };
-  }, []);
-
-  // Voice mic: copied from the old checkout page's toggleMic.
-  const toggleMic = () => {
-    if (micListening) {
-      try {
-        recognitionRef.current?.stop();
-      } catch {}
-      setMicListening(false);
-      return;
-    }
-
-    const win = window as unknown as {
-      SpeechRecognition?: SpeechRecognitionCtor;
-      webkitSpeechRecognition?: SpeechRecognitionCtor;
-    };
-    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
-    if (!SpeechRec) {
-      setStatusMessage("اس براؤزر میں مائیک سپورٹ نہیں ہے؛ براہِ راست ٹائپ کریں۔");
-      return;
-    }
-
-    const rec = new SpeechRec();
-    rec.lang = micLang;
-    rec.interimResults = false;
-    rec.maxAlternatives = 1;
-    rec.onresult = (event) => {
-      const spoken = event.results?.[0]?.[0]?.transcript?.trim() || "";
-      if (spoken) {
-        setItemNameInput((prev) => (prev ? `${prev} ${spoken}`.trim() : spoken));
-        setStatusMessage(`🎤 مائیک سے لکھا گیا: "${spoken}"`);
-      }
-    };
-    rec.onerror = () => {
-      setMicListening(false);
-      setStatusMessage("مائیک سننے میں مسئلہ آیا، دوبارہ کوشش کریں۔");
-    };
-    rec.onend = () => setMicListening(false);
-
-    recognitionRef.current = rec;
-    setMicListening(true);
-    setStatusMessage(
-      micLang === "ur-PK" ? "🎤 مائیک آن ہے — آئٹم کا نام بولیں..." : "🎤 Mic on — speak item name..."
-    );
-    try {
-      rec.start();
-    } catch {
-      setMicListening(false);
-      setStatusMessage("مائیک شروع نہیں ہو سکا۔");
-    }
   };
 
   const stopCameraScanner = () => {
@@ -694,35 +618,12 @@ export default function WholesalePosPdfPage({
         )}
 
         <div style={{ display: "grid", gridTemplateColumns: "1fr 110px 75px", gap: 8, marginBottom: 8 }}>
-          <div style={{ display: "flex", gap: 4 }}>
-            <input
-              placeholder="Item Name (Optional)..."
-              value={itemNameInput}
-              onChange={(e) => setItemNameInput(e.target.value)}
-              style={{ padding: 8, borderRadius: 6, border: "1px solid #d1d5db", minWidth: 0, flex: 1 }}
-            />
-            <button
-              type="button"
-              onClick={() => setMicLang((prev) => (prev === "ur-PK" ? "en-US" : "ur-PK"))}
-              style={{ border: "1px solid #d1d5db", borderRadius: 6, background: "#fff", fontSize: 11, fontWeight: 700, padding: "0 6px", cursor: "pointer" }}
-            >
-              {micLang === "ur-PK" ? "UR" : "EN"}
-            </button>
-            <button
-              type="button"
-              onClick={toggleMic}
-              aria-label="Voice Mic"
-              style={{
-                border: micListening ? "1px solid #ef4444" : "1px solid #d1d5db",
-                borderRadius: 6,
-                background: micListening ? "#fef2f2" : "#fff",
-                padding: "0 8px",
-                cursor: "pointer",
-              }}
-            >
-              {micListening ? "⏹" : "🎤"}
-            </button>
-          </div>
+          <input
+            placeholder="Item Name (Optional)..."
+            value={itemNameInput}
+            onChange={(e) => setItemNameInput(e.target.value)}
+            style={{ padding: 8, borderRadius: 6, border: "1px solid #d1d5db" }}
+          />
           <input
             type="number"
             placeholder="Price (Rs)"
