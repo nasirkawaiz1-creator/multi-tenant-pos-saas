@@ -1,12 +1,35 @@
 "use client";
 
 import { useState, useEffect, useRef, type ChangeEvent, type FormEvent } from 'react';
+import { apiFetch } from '@pos/api-client';
 import { buildPdfInvoiceHtml } from './dashboard/WholesalePosPdfPage';
 
 interface StoreProfile {
   name: string;
   details: string;
+  phone: string;
   adminPhone: string;
+}
+
+interface CurrentStoreApiResponse {
+  id?: string;
+  name?: string;
+  storeName?: string;
+  address?: string;
+  details?: string;
+  storeAddress?: string;
+  phone?: string;
+  storePhone?: string;
+  adminPhone?: string;
+  ownerPhone?: string;
+  owner_phone?: string;
+  attendantName?: string;
+  userName?: string;
+  store?: CurrentStoreApiResponse;
+  user?: {
+    name?: string;
+    email?: string;
+  };
 }
 
 interface BillItem {
@@ -55,15 +78,24 @@ function consumeInvoice(): string {
   return `local-${current}`;
 }
 
+function cleanPhoneDigits(phone: string): string {
+  const digits = String(phone || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0') && digits.length === 11) {
+    return `92${digits.slice(1)}`;
+  }
+  return digits;
+}
+
 export default function UniversalPOS() {
-  const [storeInfo, setStoreInfo] = useState<StoreProfile>({ 
-    name: 'Imdad Cosmetics', 
-    details: 'Shop # B1-A, Kamil Plaza, Basement Bara Bazar, Rawalpindi',
-    adminPhone: '923451523394' // Owner / Admin official number
+  const [storeInfo, setStoreInfo] = useState<StoreProfile>({
+    name: '',
+    details: '',
+    phone: '',
+    adminPhone: '',
   });
-  
-  // Attendant / Operator Name state (e.g. Nasir or staff name)
-  const [attendantName, setAttendantName] = useState<string>('Nasir Farooq');
+  const [storeLoading, setStoreLoading] = useState<boolean>(true);
+  const [attendantName, setAttendantName] = useState<string>('');
 
   // Customer Details State
   const [customerName, setCustomerName] = useState<string>('');
@@ -83,6 +115,59 @@ export default function UniversalPOS() {
 
   useEffect(() => {
     setInvoiceNo(`local-${readNextInvoice()}`);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadCurrentStore() {
+      setStoreLoading(true);
+      try {
+        const raw = await apiFetch<CurrentStoreApiResponse>('/stores/current');
+        if (!active) return;
+
+        const base = raw?.store || raw;
+        const name = (base?.name || base?.storeName || '').trim();
+        const details = (base?.details || base?.address || base?.storeAddress || '').trim();
+        const phone = (base?.phone || base?.storePhone || '').trim();
+        const adminPhone = cleanPhoneDigits(
+          base?.adminPhone || base?.ownerPhone || base?.owner_phone || phone
+        );
+
+        setStoreInfo({
+          name,
+          details,
+          phone,
+          adminPhone,
+        });
+
+        const operator = (
+          raw?.user?.name ||
+          raw?.attendantName ||
+          raw?.userName ||
+          raw?.user?.email ||
+          ''
+        ).trim();
+        if (operator) {
+          setAttendantName(operator);
+        }
+      } catch {
+        if (!active) return;
+        setStoreInfo({
+          name: '',
+          details: '',
+          phone: '',
+          adminPhone: '',
+        });
+      } finally {
+        if (active) setStoreLoading(false);
+      }
+    }
+
+    loadCurrentStore();
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Voice mic + camera/QR scan state
@@ -213,11 +298,18 @@ export default function UniversalPOS() {
     };
   }, [cameraOpen]);
 
+  const storeContactText = [
+    storeInfo.details,
+    storeInfo.phone ? `Ph: ${storeInfo.phone}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
   const openPdfBill = () => {
     const html = buildPdfInvoiceHtml({
-      storeName: storeInfo.name,
+      storeName: storeInfo.name || 'Store',
       storeAddress: storeInfo.details,
-      storePhone: '03451523394',
+      storePhone: storeInfo.phone,
       invoiceNo: `#${invoiceNo}`,
       invoiceDate: new Date().toLocaleDateString('en-GB'),
       customerName: customerName || 'Customer',
@@ -241,7 +333,7 @@ export default function UniversalPOS() {
     w.document.write(html);
     w.document.close();
     w.focus();
-    w.print(); // choose "Save as PDF" in the print dialog
+    w.print();
   };
 
   const handleCSVImport = (event: ChangeEvent<HTMLInputElement>) => {
@@ -308,16 +400,21 @@ export default function UniversalPOS() {
     }
 
     const itemsText = billItems.map(i => `${i.name} (${i.price} x ${i.qty}) - Rs ${i.total}`).join('\n');
-    const message = `*${storeInfo.name}*\nInvoice: #${invoiceNo}\nAttendant: ${attendantName}\n\nItems:\n${itemsText}\n\n*Grand Total: Rs ${grandTotal.toFixed(2)}*\n\nThank you for shopping with us! (Owner Contact: ${storeInfo.adminPhone})`;
-    
+    const ownerLine = storeInfo.adminPhone ? `\n\nThank you for shopping with us! (Owner Contact: ${storeInfo.adminPhone})` : '\n\nThank you for shopping with us!';
+    const message = `*${storeInfo.name || 'Store'}*\nInvoice: #${invoiceNo}\nAttendant: ${attendantName}\n\nItems:\n${itemsText}\n\n*Grand Total: Rs ${grandTotal.toFixed(2)}*${ownerLine}`;
+
     const encodedMsg = encodeURIComponent(message);
-    const cleanPhone = whatsappNumber.replace(/[^0-9]/g, '');
+    const cleanPhone = cleanPhoneDigits(whatsappNumber);
     window.open(`https://wa.me/${cleanPhone}?text=${encodedMsg}`, '_blank');
   };
 
   const sendToOwner = () => {
+    if (!storeInfo.adminPhone) {
+      alert('اسٹور اونر کا واٹس ایپ نمبر پروفائل میں موجود نہیں ہے۔');
+      return;
+    }
     const itemsText = billItems.map(i => `${i.name} (${i.price} x ${i.qty}) - Rs ${i.total}`).join('\n');
-    const message = `*Store Owner Copy*\nShop: ${storeInfo.name}\nInvoice: #${invoiceNo}\nBilled By: ${attendantName}\n\nItems:\n${itemsText}\n\n*Grand Total: Rs ${grandTotal.toFixed(2)}*`;
+    const message = `*Store Owner Copy*\nShop: ${storeInfo.name || 'Store'}\nInvoice: #${invoiceNo}\nBilled By: ${attendantName}\n\nItems:\n${itemsText}\n\n*Grand Total: Rs ${grandTotal.toFixed(2)}*`;
     const encodedMsg = encodeURIComponent(message);
     window.open(`https://wa.me/${storeInfo.adminPhone}?text=${encodedMsg}`, '_blank');
   };
@@ -326,15 +423,19 @@ export default function UniversalPOS() {
     <div style={{ padding: '20px', fontFamily: 'Arial, sans-serif', maxWidth: '900px', margin: '0 auto' }}>
       {/* Store Header */}
       <div style={{ borderBottom: '2px solid #333', paddingBottom: '10px', marginBottom: '20px' }}>
-        <h1 style={{ margin: '0 0 5px 0', color: '#1a1a1a' }}>{storeInfo.name}</h1>
-        <p style={{ margin: 0, color: '#666', fontSize: '14px' }}><b>{storeInfo.details} | Ph: 03451523394</b></p>
+        <h1 style={{ margin: '0 0 5px 0', color: '#1a1a1a' }}>
+          {storeLoading ? 'Loading Store...' : (storeInfo.name || 'Store POS')}
+        </h1>
+        {storeContactText && (
+          <p style={{ margin: 0, color: '#666', fontSize: '14px' }}><b>{storeContactText}</b></p>
+        )}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '5px' }}>
           <p style={{ margin: 0, color: '#007bff', fontSize: '14px' }}><b>Invoice No: #{invoiceNo}</b></p>
           <div style={{ fontSize: '13px' }}>
             <span>Attendant/Operator: </span>
-            <input 
-              type="text" 
-              value={attendantName} 
+            <input
+              type="text"
+              value={attendantName}
               onChange={(e) => setAttendantName(e.target.value)}
               style={{ padding: '3px 6px', fontSize: '13px', borderRadius: '4px', border: '1px solid #ccc', width: '120px' }}
             />
@@ -512,8 +613,10 @@ export default function UniversalPOS() {
           </div>
 
           <div style={{ textAlign: 'center', borderBottom: '1px solid #ddd', paddingBottom: '10px', marginBottom: '15px' }}>
-            <h2 style={{ margin: '0 0 5px 0' }}>{storeInfo.name}</h2>
-            <p style={{ margin: 0, fontSize: '12px', color: '#666' }}>{storeInfo.details} | Ph: 03451523394</p>
+            <h2 style={{ margin: '0 0 5px 0' }}>{storeInfo.name || 'Store'}</h2>
+            {storeContactText && (
+              <p style={{ margin: 0, fontSize: '12px', color: '#666' }}>{storeContactText}</p>
+            )}
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', marginBottom: '6px', fontWeight: 'bold' }}>
@@ -557,13 +660,13 @@ export default function UniversalPOS() {
               onClick={sendToWhatsApp}
               style={{ width: '100%', padding: '12px', background: '#28a745', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '15px', fontWeight: 'bold', marginBottom: '8px' }}
             >
-              💬 Send Receipt to Customer (via Admin)
+              💬 Send Receipt to Customer
             </button>
             <button
               onClick={sendToOwner}
               style={{ width: '100%', padding: '12px', background: '#fff', color: '#28a745', border: '1px solid #28a745', borderRadius: '4px', cursor: 'pointer', fontSize: '15px', fontWeight: 'bold', marginBottom: '8px' }}
             >
-              📱 Send Copy to Store Owner ({storeInfo.adminPhone})
+              📱 Send Copy to Store Owner {storeInfo.adminPhone ? `(${storeInfo.adminPhone})` : ''}
             </button>
             <button
               onClick={openPdfBill}
