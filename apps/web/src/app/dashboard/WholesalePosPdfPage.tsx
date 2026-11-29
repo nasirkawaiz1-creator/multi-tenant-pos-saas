@@ -24,12 +24,21 @@ export interface SavedCustomer {
   address: string;
 }
 
+export interface StoreProfile {
+  name: string;
+  address?: string;
+  phone?: string;
+  ownerPhone?: string;
+}
+
 interface WholesalePosPdfPageProps {
+  store?: StoreProfile | null;
   storeName?: string;
   storeAddress?: string;
   storePhone?: string;
   ownerPhone?: string;
   attendantName?: string;
+  invoiceNumber?: string;
   catalog?: CatalogItem[];
   savedCustomers?: SavedCustomer[];
   onSendWhatsappPdf?: (payload: {
@@ -45,6 +54,7 @@ interface WholesalePosPdfPageProps {
     subtotal: number;
     grandTotal: number;
     htmlInvoice: string;
+    whatsappUrl: string;
   }) => Promise<void> | void;
 }
 
@@ -60,6 +70,36 @@ interface BarcodeDetectorConstructor {
   new (options?: { formats?: string[] }): BarcodeDetectorInstance;
 }
 
+interface SpeechRecognitionAlternativeLike {
+  transcript?: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal?: boolean;
+  length: number;
+  0?: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex?: number;
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionInstanceLike {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+interface SpeechRecognitionConstructorLike {
+  new (): SpeechRecognitionInstanceLike;
+}
+
 function escapeHtml(value: string | number): string {
   return String(value)
     .replace(/&/g, "&amp;")
@@ -68,7 +108,17 @@ function escapeHtml(value: string | number): string {
     .replace(/"/g, "&quot;");
 }
 
-export function buildPdfInvoiceHtml(params: {
+function normalizePhoneForWhatsapp(phone: string): string {
+  const digits = String(phone || "").replace(/[^\d]/g, "");
+  if (!digits) return "";
+  if (digits.startsWith("00")) return digits.slice(2);
+  if (digits.startsWith("0") && digits.length === 11) {
+    return `92${digits.slice(1)}`;
+  }
+  return digits;
+}
+
+function buildPdfInvoiceHtml(params: {
   storeName: string;
   storeAddress: string;
   storePhone: string;
@@ -93,6 +143,10 @@ export function buildPdfInvoiceHtml(params: {
     )
     .join("");
 
+  const contactLine = [params.storeAddress, params.storePhone ? `Ph: ${params.storePhone}` : ""]
+    .filter(Boolean)
+    .join(" | ");
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -103,8 +157,8 @@ export function buildPdfInvoiceHtml(params: {
   <div style="max-width:820px;margin:0 auto;border:1.5px solid #111827;padding:20px;">
     <div style="text-align:right;font-size:12px;color:#4b5563;">Page 1 of 1</div>
     <div style="text-align:center;border-bottom:2px solid #111827;padding-bottom:10px;margin-bottom:14px;">
-      <div style="font-size:24px;font-weight:800;text-transform:uppercase;">${escapeHtml(params.storeName)}</div>
-      <div style="font-size:12px;color:#374151;margin-top:4px;">${escapeHtml(params.storeAddress)} | Ph: ${escapeHtml(params.storePhone)}</div>
+      <div style="font-size:24px;font-weight:800;text-transform:uppercase;">${escapeHtml(params.storeName || "Store Invoice")}</div>
+      ${contactLine ? `<div style="font-size:12px;color:#374151;margin-top:4px;">${escapeHtml(contactLine)}</div>` : ""}
     </div>
 
     <table style="width:100%;border-collapse:collapse;margin-bottom:14px;font-size:13px;">
@@ -153,16 +207,30 @@ export function buildPdfInvoiceHtml(params: {
 }
 
 export default function WholesalePosPdfPage({
-  storeName = "Imdad Cosmetics",
-  storeAddress = "Shop # B1-A, Kamil Plaza, Basement Bara Bazar, Rawalpindi",
-  storePhone = "03451523394",
-  ownerPhone = "03429489544",
-  attendantName = "Nasir Farooq",
+  store,
+  storeName = "",
+  storeAddress = "",
+  storePhone = "",
+  ownerPhone = "",
+  attendantName = "",
+  invoiceNumber,
   catalog = [],
   savedCustomers = [],
   onSendWhatsappPdf,
 }: WholesalePosPdfPageProps) {
-  const [invoiceNo] = useState("#local-20");
+  const activeStoreName = (store?.name ?? storeName).trim();
+  const activeStoreAddress = (store?.address ?? storeAddress).trim();
+  const activeStorePhone = (store?.phone ?? storePhone).trim();
+  const activeOwnerPhone = (store?.ownerPhone ?? ownerPhone ?? activeStorePhone).trim();
+
+  const generatedInvoiceNo = useMemo(() => {
+    if (invoiceNumber && invoiceNumber.trim()) return invoiceNumber.trim();
+    const stamp = new Date().toISOString().slice(2, 10).replace(/-/g, "");
+    const suffix = Math.floor(100 + Math.random() * 900);
+    return `INV-${stamp}-${suffix}`;
+  }, [invoiceNumber, activeStoreName]);
+
+  const [invoiceNo, setInvoiceNo] = useState(generatedInvoiceNo);
   const [attendant, setAttendant] = useState(attendantName);
 
   const [selectedSavedId, setSelectedSavedId] = useState<string>("");
@@ -175,6 +243,9 @@ export default function WholesalePosPdfPage({
   const [itemPriceInput, setItemPriceInput] = useState("");
   const [itemQtyInput, setItemQtyInput] = useState("1");
 
+  const [voiceLang, setVoiceLang] = useState<"ur-PK" | "en-US">("ur-PK");
+  const [isListening, setIsListening] = useState(false);
+
   const [items, setItems] = useState<BillLineItem[]>([]);
   const [sendTarget, setSendTarget] = useState<"customer" | "owner" | "saved_customer">("customer");
   const [statusMessage, setStatusMessage] = useState<string>("");
@@ -186,6 +257,87 @@ export default function WholesalePosPdfPage({
   const barcodeRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
+
+  useEffect(() => {
+    setInvoiceNo(generatedInvoiceNo);
+  }, [generatedInvoiceNo]);
+
+  useEffect(() => {
+    setAttendant(attendantName);
+  }, [attendantName]);
+
+  useEffect(() => {
+    setSelectedSavedId("");
+    setCustomerName("");
+    setCustomerPhone("");
+    setCustomerAddress("");
+    setItems([]);
+    setStatusMessage("");
+  }, [activeStoreName, activeStorePhone]);
+
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
+
+  const toggleMic = () => {
+    if (isListening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setIsListening(false);
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: SpeechRecognitionConstructorLike;
+      webkitSpeechRecognition?: SpeechRecognitionConstructorLike;
+    };
+    const SpeechCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+
+    if (!SpeechCtor) {
+      setStatusMessage("اس براؤزر میں وائس مائیک سپورٹ دستیاب نہیں ہے۔");
+      return;
+    }
+
+    const recognition = new SpeechCtor();
+    recognition.lang = voiceLang;
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+
+    recognition.onresult = (event: SpeechRecognitionEventLike) => {
+      const startIdx = event.resultIndex ?? 0;
+      const parts: string[] = [];
+      for (let i = startIdx; i < event.results.length; i++) {
+        const transcript = event.results[i]?.[0]?.transcript?.trim();
+        if (transcript) parts.push(transcript);
+      }
+      if (parts.length > 0) {
+        const spoken = parts.join(" ");
+        setItemNameInput((prev) => (prev ? `${prev} ${spoken}`.trim() : spoken));
+        setStatusMessage(`آواز درج ہو گئی: "${spoken}"`);
+      }
+    };
+
+    recognition.onerror = () => {
+      setIsListening(false);
+      setStatusMessage("مائیک سے آواز سننے میں مسئلہ آیا، دوبارہ کوشش کریں۔");
+    };
+
+    recognition.onend = () => {
+      setIsListening(false);
+    };
+
+    recognitionRef.current = recognition;
+    setIsListening(true);
+    recognition.start();
+  };
 
   const addItemToBill = (overrideCode?: string) => {
     const rawCode = (overrideCode ?? barcodeInput).trim();
@@ -380,12 +532,24 @@ export default function WholesalePosPdfPage({
   const resolveRecipient = () => {
     const saved = savedCustomers.find((c) => c.id === selectedSavedId);
     if (sendTarget === "owner") {
-      return { name: storeName, phone: ownerPhone };
+      return { name: activeStoreName || "Store Owner", phone: activeOwnerPhone };
     }
     if (sendTarget === "saved_customer" && saved) {
       return { name: saved.name, phone: saved.phone };
     }
     return { name: customerName || "Customer", phone: customerPhone };
+  };
+
+  const openPrintableInvoice = (htmlInvoice: string) => {
+    const printWin = window.open("", "_blank", "width=900,height=700");
+    if (!printWin) return;
+    printWin.document.open();
+    printWin.document.write(htmlInvoice);
+    printWin.document.close();
+    printWin.focus();
+    setTimeout(() => {
+      printWin.print();
+    }, 250);
   };
 
   const handleCompleteAndSendPdf = async () => {
@@ -395,16 +559,17 @@ export default function WholesalePosPdfPage({
     }
 
     const recipient = resolveRecipient();
-    if (!recipient.phone.trim()) {
-      setStatusMessage("منتخب آپشن کے لیے موبائل نمبر موجود نہیں ہے۔");
+    const waDigits = normalizePhoneForWhatsapp(recipient.phone);
+    if (!waDigits) {
+      setStatusMessage("منتخب آپشن کے لیے درست موبائل نمبر موجود نہیں ہے۔");
       return;
     }
 
     const invoiceDate = new Date().toLocaleDateString("en-GB");
     const htmlInvoice = buildPdfInvoiceHtml({
-      storeName,
-      storeAddress,
-      storePhone,
+      storeName: activeStoreName || "Store",
+      storeAddress: activeStoreAddress,
+      storePhone: activeStorePhone,
       invoiceNo,
       invoiceDate,
       customerName: customerName || recipient.name,
@@ -414,8 +579,24 @@ export default function WholesalePosPdfPage({
       grandTotal,
     });
 
+    const summaryLines = [
+      activeStoreName ? `*${activeStoreName}*` : "*Invoice*",
+      activeStoreAddress ? activeStoreAddress : "",
+      activeStorePhone ? `Ph: ${activeStorePhone}` : "",
+      `Invoice: ${invoiceNo} | Date: ${invoiceDate}`,
+      `Customer: ${customerName || recipient.name}`,
+      ...items.map(
+        (i, idx) => `${idx + 1}. ${i.name} (${i.qty} x ${i.netPrice.toFixed(0)} = ${i.total.toFixed(0)})`
+      ),
+      `Grand Total: Rs. ${grandTotal.toFixed(2)}`,
+    ].filter(Boolean);
+
+    const whatsappUrl = `https://wa.me/${waDigits}?text=${encodeURIComponent(summaryLines.join("\n"))}`;
+
     setIsSending(true);
     try {
+      openPrintableInvoice(htmlInvoice);
+
       if (onSendWhatsappPdf) {
         await onSendWhatsappPdf({
           targetType: sendTarget,
@@ -430,10 +611,14 @@ export default function WholesalePosPdfPage({
           subtotal,
           grandTotal,
           htmlInvoice,
+          whatsappUrl,
         });
+      } else {
+        window.open(whatsappUrl, "_blank", "noopener,noreferrer");
       }
+
       setStatusMessage(
-        `PDF بل ${recipient.name} (${recipient.phone.trim()}) کے واٹس ایپ کے لیے تیار/ارسال ہو گیا۔`
+        `PDF بل اور واٹس ایپ لنک ${recipient.name} (${recipient.phone.trim()}) کے لیے تیار ہو گیا۔`
       );
     } catch {
       setStatusMessage("PDF / WhatsApp بھیجنے میں مسئلہ آیا، دوبارہ کوشش کریں۔");
@@ -445,10 +630,16 @@ export default function WholesalePosPdfPage({
   return (
     <div style={{ maxWidth: 520, margin: "0 auto", padding: 16, fontFamily: "sans-serif" }}>
       <div style={{ borderBottom: "1px solid #e5e7eb", paddingBottom: 12, marginBottom: 14 }}>
-        <h2 style={{ margin: 0, fontSize: 20 }}>{storeName}</h2>
-        <p style={{ margin: "4px 0", fontSize: 13, color: "#4b5563" }}>
-          {storeAddress} | Ph: {storePhone}
-        </p>
+        <h2 style={{ margin: 0, fontSize: 20 }}>
+          {activeStoreName || "Loading Store Profile..."}
+        </h2>
+        {(activeStoreAddress || activeStorePhone) && (
+          <p style={{ margin: "4px 0", fontSize: 13, color: "#4b5563" }}>
+            {[activeStoreAddress, activeStorePhone ? `Ph: ${activeStorePhone}` : ""]
+              .filter(Boolean)
+              .join(" | ")}
+          </p>
+        )}
         <div
           style={{
             display: "flex",
@@ -552,7 +743,7 @@ export default function WholesalePosPdfPage({
         />
       </div>
 
-      {/* Barcode / QR Scan + Camera Scanner + Manual Entry */}
+      {/* Barcode / QR Scan + Camera Scanner + Voice Mic + Manual Entry */}
       <div style={{ marginBottom: 14 }}>
         <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
           <input
@@ -641,21 +832,57 @@ export default function WholesalePosPdfPage({
           />
         </div>
 
-        <button
-          type="button"
-          onClick={() => addItemToBill()}
-          style={{
-            background: "#16a34a",
-            color: "#fff",
-            border: "none",
-            borderRadius: 6,
-            padding: "9px 16px",
-            fontWeight: 700,
-            cursor: "pointer",
-          }}
-        >
-          + Add Item
-        </button>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            onClick={() => addItemToBill()}
+            style={{
+              background: "#16a34a",
+              color: "#fff",
+              border: "none",
+              borderRadius: 6,
+              padding: "9px 16px",
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            + Add Item
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleMic}
+            style={{
+              background: isListening ? "#dc2626" : "#334155",
+              color: "#fff",
+              border: "none",
+              borderRadius: 6,
+              padding: "9px 12px",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            {isListening ? "Stop Mic" : "Mic"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setVoiceLang((prev) => (prev === "ur-PK" ? "en-US" : "ur-PK"))}
+            style={{
+              background: "#f1f5f9",
+              color: "#0f172a",
+              border: "1px solid #cbd5e1",
+              borderRadius: 6,
+              padding: "8px 10px",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            {voiceLang === "ur-PK" ? "UR" : "EN"}
+          </button>
+        </div>
       </div>
 
       {/* Items Table */}
