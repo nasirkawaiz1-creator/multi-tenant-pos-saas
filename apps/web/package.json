@@ -13,6 +13,8 @@
     "@pos/api-client": "workspace:*",
     "@pos/types": "workspace:*",
     "@pos/ui": "workspace:*",
+    "html2canvas": "^1.4.1",
+    "jspdf": "^4.2.1",
     "next": "^15.3.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

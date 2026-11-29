@@ -105,6 +105,7 @@ export default function UniversalPOS() {
   const [barcode, setBarcode] = useState<string>('');
   const [itemName, setItemName] = useState<string>('');
   const [price, setPrice] = useState<string>('');
+  const [qty, setQty] = useState<string>('1');
   const [billItems, setBillItems] = useState<BillItem[]>([]);
 
   const [invoiceNo, setInvoiceNo] = useState<string>('local-17');
@@ -301,8 +302,8 @@ export default function UniversalPOS() {
     .filter(Boolean)
     .join(' | ');
 
-  const openPdfBill = () => {
-    const html = buildPdfInvoiceHtml({
+  const buildInvoiceHtml = () =>
+    buildPdfInvoiceHtml({
       storeName: storeInfo.name || 'Store',
       storeAddress: storeInfo.details,
       storePhone: storeInfo.phone,
@@ -321,6 +322,9 @@ export default function UniversalPOS() {
       subtotal,
       grandTotal,
     });
+
+  const openPdfBill = () => {
+    const html = buildInvoiceHtml();
     const w = window.open('', '_blank');
     if (!w) {
       alert('پاپ اپ بلاک ہے؛ براہ کرم اجازت دیں۔');
@@ -330,6 +334,70 @@ export default function UniversalPOS() {
     w.document.close();
     w.focus();
     w.print();
+  };
+
+  const generatePdfFile = async (): Promise<File> => {
+    const [{ default: html2canvas }, { jsPDF }] = await Promise.all([import('html2canvas'), import('jspdf')]);
+    const html = buildInvoiceHtml();
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;left:-10000px;top:0;width:820px;background:#fff;';
+    const body = new DOMParser().parseFromString(html, 'text/html').body;
+    host.innerHTML = body.innerHTML;
+    document.body.appendChild(host);
+    try {
+      const canvas = await html2canvas(host, { scale: 2, backgroundColor: '#ffffff' });
+      const pdf = new jsPDF({ unit: 'pt', format: 'a4' });
+      const pageW = pdf.internal.pageSize.getWidth();
+      const pageH = pdf.internal.pageSize.getHeight();
+      const imgH = (canvas.height * pageW) / canvas.width;
+      const img = canvas.toDataURL('image/jpeg', 0.95);
+      let y = 0;
+      pdf.addImage(img, 'JPEG', 0, y, pageW, imgH);
+      while (imgH + y > pageH) {
+        y -= pageH;
+        if (imgH + y <= 0) break;
+        pdf.addPage();
+        pdf.addImage(img, 'JPEG', 0, y, pageW, imgH);
+      }
+      const blob = pdf.output('blob');
+      return new File([blob], `invoice-${invoiceNo}.pdf`, { type: 'application/pdf' });
+    } finally {
+      document.body.removeChild(host);
+    }
+  };
+
+  // Shares the PDF via Web Share API; otherwise downloads it and opens WhatsApp with instructions.
+  const sharePdf = async (title: string, phone: string) => {
+    let file: File;
+    try {
+      file = await generatePdfFile();
+    } catch {
+      alert('PDF بنانے میں مسئلہ آیا۔ دوبارہ کوشش کریں۔ / Could not generate the PDF.');
+      return;
+    }
+    const text = `${title} - Invoice #${invoiceNo} - Rs ${grandTotal.toFixed(2)}`;
+    const nav = navigator as Navigator & { canShare?: (d: ShareData) => boolean };
+    if (nav.share && nav.canShare && nav.canShare({ files: [file] })) {
+      try {
+        await nav.share({ files: [file], title, text });
+        setToolMessage('PDF shared.');
+        return;
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+      }
+    }
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    const msg = 'File sharing is not supported in this browser. The PDF was downloaded to your device; attach it manually in the WhatsApp chat that opens.\n\nاس براؤزر میں فائل شیئر نہیں ہو سکتی۔ PDF ڈاؤن لوڈ ہو گئی ہے، کھلنے والی واٹس ایپ چیٹ میں اسے خود اٹیچ کریں۔';
+    setToolMessage(msg);
+    alert(msg);
+    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, '_blank');
   };
 
   const handleCSVImport = (event: ChangeEvent<HTMLInputElement>) => {
@@ -349,20 +417,26 @@ export default function UniversalPOS() {
     const finalBarcode = barcode.trim() !== '' ? barcode : `AUTO-${Math.floor(100000 + Math.random() * 900000)}`;
     const finalName = itemName.trim() !== '' ? itemName : `Product (${finalBarcode})`;
     const priceNum = parseFloat(price) || 0;
+    const qtyNum = parseFloat(qty);
+    if (!qtyNum || qtyNum <= 0) {
+      alert('براہ کرم درست مقدار (Qty) درج کریں!');
+      return;
+    }
 
     const newItem: BillItem = {
       id: Date.now(),
       barcode: finalBarcode,
       name: finalName,
-      qty: 1,
+      qty: qtyNum,
       price: priceNum,
-      total: priceNum * 1,
+      total: priceNum * qtyNum,
     };
 
     setBillItems([...billItems, newItem]);
     setBarcode('');
     setItemName('');
     setPrice('');
+    setQty('1');
   };
 
   const subtotal = billItems.reduce((acc, item) => acc + item.total, 0);
@@ -394,14 +468,7 @@ export default function UniversalPOS() {
       alert('براہ کرم کسٹمر کا واٹس ایپ نمبر درج کریں!');
       return;
     }
-
-    const itemsText = billItems.map(i => `${i.name} (${i.price} x ${i.qty}) - Rs ${i.total}`).join('\n');
-    const ownerLine = storeInfo.adminPhone ? `\n\nThank you for shopping with us! (Owner Contact: ${storeInfo.adminPhone})` : '\n\nThank you for shopping with us!';
-    const message = `*${storeInfo.name || 'Store'}*\nInvoice: #${invoiceNo}\nAttendant: ${attendantName}\n\nItems:\n${itemsText}\n\n*Grand Total: Rs ${grandTotal.toFixed(2)}*${ownerLine}`;
-
-    const encodedMsg = encodeURIComponent(message);
-    const cleanPhone = cleanPhoneDigits(whatsappNumber);
-    window.open(`https://wa.me/${cleanPhone}?text=${encodedMsg}`, '_blank');
+    void sharePdf(storeInfo.name || 'Store', cleanPhoneDigits(whatsappNumber));
   };
 
   const sendToOwner = () => {
@@ -409,10 +476,7 @@ export default function UniversalPOS() {
       alert('اسٹور اونر کا واٹس ایپ نمبر پروفائل میں موجود نہیں ہے۔');
       return;
     }
-    const itemsText = billItems.map(i => `${i.name} (${i.price} x ${i.qty}) - Rs ${i.total}`).join('\n');
-    const message = `*Store Owner Copy*\nShop: ${storeInfo.name || 'Store'}\nInvoice: #${invoiceNo}\nBilled By: ${attendantName}\n\nItems:\n${itemsText}\n\n*Grand Total: Rs ${grandTotal.toFixed(2)}*`;
-    const encodedMsg = encodeURIComponent(message);
-    window.open(`https://wa.me/${storeInfo.adminPhone}?text=${encodedMsg}`, '_blank');
+    void sharePdf(`Store Owner Copy - ${storeInfo.name || 'Store'}`, cleanPhoneDigits(storeInfo.adminPhone));
   };
 
   return (
@@ -514,6 +578,16 @@ export default function UniversalPOS() {
                 {micListening ? '⏹' : '🎤'}
               </button>
             </div>
+            <input
+              type="number"
+              min="0"
+              step="any"
+              placeholder="Qty"
+              aria-label="Qty"
+              value={qty}
+              onChange={(e) => setQty(e.target.value)}
+              style={{ flex: '0 0 80px', padding: '10px', fontSize: '16px', borderRadius: '4px', border: '1px solid #ccc', minWidth: '70px' }}
+            />
             <input
               ref={priceRef}
               type="number"
