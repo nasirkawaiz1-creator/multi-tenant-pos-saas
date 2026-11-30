@@ -711,7 +711,10 @@ export default function CheckoutPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             source: "railway-pos-checkout",
+            token: getToken() || "",
             recipientRole,
+            recipientName:
+              recipientRole === "owner" ? storeInfo.name || "" : "",
             toPhone: digits,
             customerPhone: normalizePhoneDigits(cleanCustomerPhone),
             ownerPhone: normalizePhoneDigits(storeInfo.phone),
