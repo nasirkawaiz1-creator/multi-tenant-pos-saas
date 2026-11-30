@@ -52,10 +52,6 @@ interface SpeechRecognitionLike {
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 
-const N8N_PDF_WEBHOOK_URL = (
-  process.env.NEXT_PUBLIC_N8N_PDF_WEBHOOK_URL || ""
-).trim();
-
 let invoiceScope = "unscoped";
 const INVOICE_SEED = 1;
 
@@ -86,28 +82,6 @@ function readNextInvoice(scope: string = invoiceScope): number {
   }
 }
 
-function normalizePhoneDigits(phone: string): string {
-  const digits = String(phone || "").replace(/[^0-9]/g, "");
-  if (!digits) return "";
-  if (digits.startsWith("0") && digits.length === 11) {
-    return `92${digits.slice(1)}`;
-  }
-  return digits;
-}
-
-async function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = String(reader.result || "");
-      const commaIndex = result.indexOf(",");
-      resolve(commaIndex >= 0 ? result.slice(commaIndex + 1) : result);
-    };
-    reader.onerror = () => reject(new Error("Failed to encode PDF file"));
-    reader.readAsDataURL(blob);
-  });
-}
-
 export default function CheckoutPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [barcodeInput, setBarcodeInput] = useState("");
@@ -123,7 +97,6 @@ export default function CheckoutPage() {
   const [receiptDiscount, setReceiptDiscount] = useState<number>(0);
   const [receiptGrandTotal, setReceiptGrandTotal] = useState<number>(0);
   const [processing, setProcessing] = useState(false);
-  const [sendingPdf, setSendingPdf] = useState(false);
   const [error, setError] = useState("");
   const [currentDateKey, setCurrentDateKey] = useState<string>(getTodayDateKey());
   const [invoiceNo, setInvoiceNo] = useState(formatInvoiceNumber(INVOICE_SEED));
@@ -563,8 +536,11 @@ export default function CheckoutPage() {
     }
   }
 
-  function buildReceiptText(cleanCustomerPhone: string, displaySubtotal: string) {
-    if (!receipt) return "";
+  function sendWhatsAppReceipt(targetPhone?: string) {
+    if (!receipt) return;
+
+    const cleanCustomerPhone = customerPhone.trim();
+
     let itemsText = "";
     receipt.items?.forEach((item, index) => {
       itemsText += `${index + 1}. ${item.productName} (${item.unitPrice} x ${
@@ -572,7 +548,12 @@ export default function CheckoutPage() {
       }) - Rs ${(parseFloat(item.unitPrice) * item.quantity).toFixed(2)}\n`;
     });
 
-    return (
+    const displaySubtotal =
+      receiptSubtotal > 0
+        ? receiptSubtotal.toFixed(2)
+        : String(receipt.subtotal ?? "0.00");
+
+    const message =
       `*${storeInfo.name}*\n` +
       `${storeInfo.details}\n` +
       `Owner Ph: ${storeInfo.phone}\n` +
@@ -588,195 +569,17 @@ export default function CheckoutPage() {
         : "") +
       `*Grand Total: Rs ${receiptGrandTotal.toFixed(2)}*\n` +
       `--------------------------------\n` +
-      `Thank you for shopping with us! (Owner: ${storeInfo.phone})`
-    );
-  }
+      `Thank you for shopping with us! (Owner: ${storeInfo.phone})`;
 
-  async function createPdfInvoiceFile(
-    cleanCustomerPhone: string,
-    displaySubtotal: string
-  ): Promise<File | null> {
-    if (!receipt) return null;
-    try {
-      const { jsPDF } = await import("jspdf");
-      const doc = new jsPDF({ unit: "pt", format: "a4" });
-      let y = 44;
-
-      doc.setFontSize(16);
-      doc.text(storeInfo.name || "Store", 40, y);
-      y += 20;
-
-      doc.setFontSize(10);
-      if (storeInfo.details) {
-        doc.text(storeInfo.details, 40, y);
-        y += 15;
-      }
-      doc.text(
-        `Owner Ph: ${storeInfo.phone || "-"} | Date: ${receiptDate}`,
-        40,
-        y
-      );
-      y += 15;
-      if (cleanCustomerPhone) {
-        doc.text(`Customer Ph: ${cleanCustomerPhone}`, 40, y);
-        y += 15;
-      }
-      doc.text(`Bill #${receipt.id} | Attendant: ${attendantName}`, 40, y);
-      y += 22;
-
-      doc.line(40, y, 555, y);
-      y += 18;
-
-      receipt.items?.forEach((item, idx) => {
-        const lineTotal = (
-          (parseFloat(item.unitPrice) || 0) * item.quantity
-        ).toFixed(2);
-        doc.text(
-          `${idx + 1}. ${item.productName} (${item.unitPrice} x ${
-            item.quantity
-          })`,
-          40,
-          y
-        );
-        doc.text(`Rs ${lineTotal}`, 480, y, { align: "right" });
-        y += 16;
-      });
-
-      y += 8;
-      doc.line(40, y, 555, y);
-      y += 18;
-
-      doc.text(`Subtotal: Rs ${displaySubtotal}`, 40, y);
-      y += 15;
-      if (receiptDiscount > 0) {
-        doc.text(`Discount: -Rs ${receiptDiscount.toFixed(2)}`, 40, y);
-        y += 15;
-      }
-      doc.setFontSize(12);
-      doc.text(`Grand Total: Rs ${receiptGrandTotal.toFixed(2)}`, 40, y);
-
-      const blob = doc.output("blob");
-      return new File([blob], `bill-${receipt.id}.pdf`, {
-        type: "application/pdf",
-      });
-    } catch (err) {
-      console.error("PDF creation failed:", err);
-      return null;
-    }
-  }
-
-  function openOldWhatsAppText(targetPhone?: string) {
-    if (!receipt) return;
-    const cleanCustomerPhone = customerPhone.trim();
-    const displaySubtotal =
-      receiptSubtotal > 0
-        ? receiptSubtotal.toFixed(2)
-        : String(receipt.subtotal ?? "0.00");
-    const message = buildReceiptText(cleanCustomerPhone, displaySubtotal);
     const encodedMessage = encodeURIComponent(message);
     let url = `https://wa.me/?text=${encodedMessage}`;
 
-    const digits = normalizePhoneDigits(targetPhone || "");
-    if (digits.length > 5) {
-      url = `https://wa.me/${digits}?text=${encodedMessage}`;
+    if (targetPhone && targetPhone.trim().length > 5) {
+      const cleanPhone = targetPhone.replace(/[^0-9]/g, "");
+      url = `https://wa.me/${cleanPhone}?text=${encodedMessage}`;
     }
 
     window.open(url, "_blank");
-  }
-
-  async function sendWhatsAppReceipt(
-    targetPhone?: string,
-    recipientRole: "customer" | "owner" = "customer"
-  ) {
-    if (!receipt) return;
-    setError("");
-    const cleanCustomerPhone = customerPhone.trim();
-    const displaySubtotal =
-      receiptSubtotal > 0
-        ? receiptSubtotal.toFixed(2)
-        : String(receipt.subtotal ?? "0.00");
-    const digits = normalizePhoneDigits(targetPhone || "");
-
-    const pdfFile = await createPdfInvoiceFile(
-      cleanCustomerPhone,
-      displaySubtotal
-    );
-
-    if (N8N_PDF_WEBHOOK_URL && pdfFile && digits.length > 5) {
-      setSendingPdf(true);
-      try {
-        const base64Pdf = await blobToBase64(pdfFile);
-        const res = await fetch(N8N_PDF_WEBHOOK_URL, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            source: "railway-pos-checkout",
-            token: getToken() || "",
-            recipientRole,
-            recipientName:
-              recipientRole === "owner" ? storeInfo.name || "" : "",
-            toPhone: digits,
-            customerPhone: normalizePhoneDigits(cleanCustomerPhone),
-            ownerPhone: normalizePhoneDigits(storeInfo.phone),
-            storeName: storeInfo.name,
-            storeDetails: storeInfo.details,
-            attendantName,
-            billId: receipt.id,
-            invoiceDate: receiptDate,
-            subtotal: displaySubtotal,
-            discount: receiptDiscount.toFixed(2),
-            grandTotal: receiptGrandTotal.toFixed(2),
-            caption: `Bill #${receipt.id} - ${storeInfo.name} - Rs ${receiptGrandTotal.toFixed(
-              2
-            )}`,
-            fileName: pdfFile.name,
-            mimeType: "application/pdf",
-            pdfBase64: base64Pdf,
-          }),
-        });
-
-        if (res.ok) {
-          setError(
-            `✅ PDF بل n8n / WhatsApp Cloud API کے ذریعے ${digits} پر بھیج دیا گیا ہے۔`
-          );
-          setSendingPdf(false);
-          return;
-        }
-      } catch (err) {
-        console.error("n8n PDF webhook failed, falling back:", err);
-      } finally {
-        setSendingPdf(false);
-      }
-    }
-
-    const nav = navigator as Navigator & {
-      canShare?: (data: ShareData) => boolean;
-    };
-    if (pdfFile && nav.share && nav.canShare?.({ files: [pdfFile] })) {
-      try {
-        await nav.share({
-          files: [pdfFile],
-          title: `Bill #${receipt.id} - ${storeInfo.name}`,
-          text: `Bill #${receipt.id} - Rs ${receiptGrandTotal.toFixed(2)}`,
-        });
-        return;
-      } catch (err) {
-        if ((err as Error)?.name === "AbortError") return;
-      }
-    }
-
-    if (pdfFile) {
-      const dlUrl = URL.createObjectURL(pdfFile);
-      const a = document.createElement("a");
-      a.href = dlUrl;
-      a.download = pdfFile.name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(dlUrl), 60000);
-    }
-
-    openOldWhatsAppText(targetPhone);
   }
 
   if (receipt) {
@@ -845,12 +648,6 @@ export default function CheckoutPage() {
                 </div>
               </div>
 
-              {error && (
-                <p className="text-sm text-blue-700 font-medium bg-blue-50 p-2 rounded">
-                  {error}
-                </p>
-              )}
-
               <div className="space-y-2 pt-2">
                 <Input
                   placeholder="Customer WhatsApp Number (e.g. 923001234567)"
@@ -859,20 +656,16 @@ export default function CheckoutPage() {
                 />
                 <Button
                   className="w-full bg-green-600 hover:bg-green-700 text-white font-bold"
-                  disabled={sendingPdf}
-                  onClick={() => sendWhatsAppReceipt(customerPhone, "customer")}
+                  onClick={() => sendWhatsAppReceipt(customerPhone)}
                 >
-                  {sendingPdf
-                    ? "Sending PDF..."
-                    : "💬 Send PDF Receipt to Customer WhatsApp"}
+                  💬 Send Receipt to Customer WhatsApp
                 </Button>
                 <Button
                   variant="outline"
                   className="w-full border-green-600 text-green-700 hover:bg-green-50 font-bold"
-                  disabled={sendingPdf}
-                  onClick={() => sendWhatsAppReceipt(storeInfo.phone, "owner")}
+                  onClick={() => sendWhatsAppReceipt(storeInfo.phone)}
                 >
-                  📱 {storeInfo.phone} — Send PDF to Owner
+                  📱 {storeInfo.phone} — Send to Owner
                 </Button>
               </div>
 
@@ -885,7 +678,6 @@ export default function CheckoutPage() {
                   setReceiptSubtotal(0);
                   setReceiptDiscount(0);
                   setReceiptGrandTotal(0);
-                  setError("");
                 }}
               >
                 New Sale
