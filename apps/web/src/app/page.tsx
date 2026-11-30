@@ -1,7 +1,8 @@
 "use client";
 
 import { useState, useEffect, useRef, type ChangeEvent, type FormEvent } from 'react';
-import { apiFetch } from '@pos/api-client';
+import { apiFetch, getToken } from '@pos/api-client';
+import type { Product } from '@pos/types';
 import { buildPdfInvoiceHtml } from './dashboard/WholesalePosPdfPage';
 
 interface StoreProfile {
@@ -69,6 +70,20 @@ interface BarcodeDetectorLike {
   detect: (source: HTMLVideoElement) => Promise<{ rawValue?: string }[]>;
 }
 type BarcodeDetectorCtor = new (options?: { formats?: string[] }) => BarcodeDetectorLike;
+
+const N8N_PDF_WEBHOOK_URL = (process.env.NEXT_PUBLIC_N8N_PDF_WEBHOOK_URL || '').trim();
+async function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = String(reader.result || '');
+      const commaIndex = result.indexOf(',');
+      resolve(commaIndex >= 0 ? result.slice(commaIndex + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to encode PDF file'));
+    reader.readAsDataURL(blob);
+  });
+}
 
 const INVOICE_KEY = "pos:nextInvoiceNo";
 const INVOICE_SEED = 17;
@@ -201,6 +216,9 @@ export default function UniversalPOS() {
 
   const [invoiceNo, setInvoiceNo] = useState<string>('local-17');
   const [orderComplete, setOrderComplete] = useState<boolean>(false);
+  const [savingSale, setSavingSale] = useState<boolean>(false);
+  const [saveError, setSaveError] = useState<string>('');
+  const [sendingPdf, setSendingPdf] = useState<boolean>(false);
 
   const catalogStorageKey = getCatalogStorageKey(storeInfo.name, storeInfo.phone);
   const customersStorageKey = getCustomersStorageKey(storeInfo.name, storeInfo.phone);
@@ -533,16 +551,109 @@ export default function UniversalPOS() {
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   };
 
-  // One tap: open WhatsApp chat with the written receipt for this exact number
-  // (saved contact or not), and download the PDF bill. No share sheet, no prompts.
-  const sendReceipt = async (heading: string, phone: string) => {
-    // Open the chat first, synchronously, so the browser does not block the popup.
-    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(buildReceiptText(heading))}`, '_blank');
+  const canShareFiles = (): boolean => {
     try {
-      downloadFile(await generatePdfFile());
-      setToolMessage(`WhatsApp chat opened for ${phone} with the receipt, and the PDF was downloaded. Attach the PDF in the chat to send it too.`);
+      const nav = navigator as Navigator & { canShare?: (data: ShareData) => boolean };
+      if (typeof nav.share !== 'function' || typeof nav.canShare !== 'function') return false;
+      return nav.canShare({ files: [new File(['%PDF-1.4'], 'bill.pdf', { type: 'application/pdf' })] });
     } catch {
-      setToolMessage('Receipt opened in WhatsApp, but the PDF could not be generated. Use "PDF Bill" to retry.');
+      return false;
+    }
+  };
+  const openReceiptText = (heading: string, phone: string): boolean =>
+    Boolean(window.open(`https://wa.me/${phone}?text=${encodeURIComponent(buildReceiptText(heading))}`, '_blank'));
+  // Sends the generated PDF bill as a real WhatsApp document:
+  // 1. n8n / WhatsApp Cloud API straight to the number (saved contact or not),
+  // 2. otherwise the device share sheet with the PDF file attached,
+  // 3. only if neither is supported: the old written receipt via wa.me + PDF download.
+  const sendReceipt = async (heading: string, phone: string, role: 'customer' | 'owner') => {
+    if (sendingPdf) return;
+    const useWebhook = Boolean(N8N_PDF_WEBHOOK_URL) && phone.length > 5;
+    const useShare = canShareFiles();
+    // No document route available: keep the old behaviour. Open the chat first,
+    // synchronously, so the browser does not block the popup.
+    if (!useWebhook && !useShare) {
+      openReceiptText(heading, phone);
+      try {
+        downloadFile(await generatePdfFile());
+        setToolMessage(`WhatsApp chat opened for ${phone} with the receipt, and the PDF was downloaded. Attach the PDF in the chat to send it too.`);
+      } catch {
+        setToolMessage('Receipt opened in WhatsApp, but the PDF could not be generated. Use "PDF Bill" to retry.');
+      }
+      return;
+    }
+    setSendingPdf(true);
+    setToolMessage('⏳ PDF تیار ہو رہا ہے...');
+    try {
+      let file: File;
+      try {
+        file = await generatePdfFile();
+      } catch {
+        openReceiptText(heading, phone);
+        setToolMessage('PDF could not be generated, so only the written receipt was opened in WhatsApp. Use "PDF Bill" to retry.');
+        return;
+      }
+      if (useWebhook) {
+        try {
+          const res = await fetch(N8N_PDF_WEBHOOK_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              source: 'railway-pos-main',
+              token: getToken() || '',
+              recipientRole: role,
+              recipientName: role === 'owner' ? storeInfo.name : customerName.trim(),
+              toPhone: phone,
+              customerPhone: cleanPhoneDigits(activeCustomerPhone),
+              ownerPhone: cleanPhoneDigits(storeInfo.adminPhone || storeInfo.phone),
+              storeName: storeInfo.name,
+              storeDetails: storeInfo.details,
+              attendantName,
+              billId: invoiceNo,
+              invoiceNumber: invoiceNo,
+              invoiceDate: new Date().toISOString().slice(0, 10),
+              subtotal: subtotal.toFixed(2),
+              grandTotal: grandTotal.toFixed(2),
+              caption: `Bill #${invoiceNo} - ${storeInfo.name || 'Store'} - Rs ${grandTotal.toFixed(2)}`,
+              fileName: file.name,
+              mimeType: 'application/pdf',
+              pdfBase64: await blobToBase64(file),
+            }),
+          });
+          if (res.ok) {
+            setToolMessage(`✅ PDF بل WhatsApp پر ${phone} کو بھیج دیا گیا ہے۔`);
+            return;
+          }
+        } catch (err) {
+          console.error('n8n PDF webhook failed, falling back:', err);
+        }
+      }
+      if (useShare) {
+        try {
+          await navigator.share({
+            files: [file],
+            title: `Bill #${invoiceNo} - ${storeInfo.name || 'Store'}`,
+            text: `Bill #${invoiceNo} - Rs ${grandTotal.toFixed(2)}`,
+          });
+          setToolMessage('✅ PDF بل شیئر کر دیا گیا۔ WhatsApp میں متعلقہ نمبر منتخب کریں۔');
+          return;
+        } catch (err) {
+          if ((err as Error)?.name === 'AbortError') {
+            setToolMessage('Share cancelled.');
+            return;
+          }
+        }
+      }
+      // Last resort: written receipt + downloaded PDF.
+      downloadFile(file);
+      const opened = openReceiptText(heading, phone);
+      setToolMessage(
+        opened
+          ? `WhatsApp chat opened for ${phone} with the receipt, and the PDF was downloaded. Attach the PDF in the chat to send it too.`
+          : 'PDF downloaded. The browser blocked the WhatsApp window; allow pop-ups and tap Send again, or attach the downloaded PDF manually.'
+      );
+    } finally {
+      setSendingPdf(false);
     }
   };
 
@@ -565,8 +676,8 @@ export default function UniversalPOS() {
     const finalName = itemName.trim() !== '' ? itemName.trim() : `Product (${finalBarcode})`;
     const priceNum = parseFloat(price) || 0;
     const qtyNum = parseFloat(qty);
-    if (!qtyNum || qtyNum <= 0) {
-      alert('براہ کرم درست مقدار (Qty) درج کریں!');
+    if (!qtyNum || qtyNum <= 0 || !Number.isInteger(qtyNum)) {
+      alert('براہ کرم پوری عدد میں درست مقدار (Qty) درج کریں!');
       return;
     }
 
@@ -597,11 +708,79 @@ export default function UniversalPOS() {
   const subtotal = billItems.reduce((acc, item) => acc + item.total, 0);
   const grandTotal = Math.max(0, subtotal);
 
-  const handleCompleteCheckout = () => {
+  // Saves the bill to the store's server the same way /checkout does:
+  // new items go to Inventory (POST /products), then one POST /orders records the sale
+  // (shown in Today's Sales) and deducts stock.
+  const saveSaleToServer = async () => {
+    const list = await apiFetch<{ data: Product[] }>('/products');
+    const known = new Map<string, Product>();
+    for (const p of list?.data ?? []) {
+      if (p.sku) known.set(p.sku.trim().toLowerCase(), p);
+    }
+    const lines: { product: Product; item: BillItem }[] = [];
+    for (const item of billItems) {
+      const key = item.barcode.trim().toLowerCase();
+      let product = known.get(key);
+      if (!product) {
+        const created = await apiFetch<Product | { data: Product }>('/products', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: item.name,
+            sku: item.barcode.trim(),
+            price: String(item.price),
+            stockQty: 9999,
+          }),
+        });
+        const saved =
+          created && typeof created === 'object' && 'data' in created
+            ? (created as { data: Product }).data
+            : (created as Product);
+        if (!saved?.id) throw new Error(`Could not save ${item.name} to inventory`);
+        product = saved;
+        known.set(key, product);
+      }
+      lines.push({ product, item });
+    }
+    // Same product on several bill lines: check the combined quantity against stock.
+    const wanted = new Map<string, { product: Product; qty: number }>();
+    for (const { product, item } of lines) {
+      const entry = wanted.get(product.id) ?? { product, qty: 0 };
+      entry.qty += item.qty;
+      wanted.set(product.id, entry);
+    }
+    for (const { product, qty } of wanted.values()) {
+      if (product.stockQty < qty) throw new Error(`Insufficient stock for ${product.name}`);
+    }
+    await apiFetch('/orders', {
+      method: 'POST',
+      body: JSON.stringify({
+        items: lines.map(({ product, item }) => ({
+          productId: product.id,
+          quantity: item.qty,
+          unitPrice: item.price,
+        })),
+        discount: 0,
+      }),
+    });
+  };
+  const handleCompleteCheckout = async () => {
+    if (savingSale) return;
     if (billItems.length === 0) {
       alert('بل میں کوئی آئٹم موجود نہیں ہے!');
       return;
     }
+    setSavingSale(true);
+    setSaveError('');
+    let saved = false;
+    try {
+      await saveSaleToServer();
+      saved = true;
+    } catch (err) {
+      setSaveError(`❌ سیل محفوظ نہیں ہوئی: ${err instanceof Error ? err.message : 'Checkout failed'}`);
+    } finally {
+      setSavingSale(false);
+    }
+    if (!saved) return;
 
     for (const item of billItems) {
       saveCatalogProduct(catalogStorageKey, {
@@ -629,6 +808,8 @@ export default function UniversalPOS() {
     setCustomerAddress('');
     setWhatsappNumber('');
     setOrderComplete(false);
+    setSaveError('');
+    setToolMessage('');
     setInvoiceNo(`local-${readNextInvoice()}`);
   };
 
@@ -646,7 +827,7 @@ export default function UniversalPOS() {
     const label = customerName.trim()
       ? `${customerName.trim()} - ${storeInfo.name || 'Store'}`
       : (storeInfo.name || 'Store');
-    void sendReceipt(label, cleanPhoneDigits(targetPhone));
+    void sendReceipt(label, cleanPhoneDigits(targetPhone), 'customer');
   };
 
   const sendToOwner = () => {
@@ -654,7 +835,7 @@ export default function UniversalPOS() {
       alert('اسٹور اونر کا واٹس ایپ نمبر پروفائل میں موجود نہیں ہے۔');
       return;
     }
-    void sendReceipt(`Store Owner Copy - ${storeInfo.name || 'Store'}`, cleanPhoneDigits(storeInfo.adminPhone));
+    void sendReceipt(`Store Owner Copy - ${storeInfo.name || 'Store'}`, cleanPhoneDigits(storeInfo.adminPhone), 'owner');
   };
 
   return (
@@ -839,11 +1020,17 @@ export default function UniversalPOS() {
               </div>
             </div>
 
+            {saveError && (
+              <div dir="auto" style={{ marginTop: '12px', fontSize: '13px', color: '#721c24', background: '#f8d7da', padding: '8px', borderRadius: '4px' }}>
+                {saveError}
+              </div>
+            )}
             <button
               onClick={handleCompleteCheckout}
-              style={{ width: '100%', marginTop: '15px', padding: '14px', background: '#007bff', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '16px', fontWeight: 'bold' }}
+              disabled={savingSale}
+              style={{ width: '100%', marginTop: '15px', padding: '14px', background: '#007bff', color: '#fff', border: 'none', borderRadius: '4px', cursor: savingSale ? 'wait' : 'pointer', opacity: savingSale ? 0.7 : 1, fontSize: '16px', fontWeight: 'bold' }}
             >
-              Complete Checkout & Generate Receipt
+              {savingSale ? 'Saving sale...' : 'Complete Checkout & Generate Receipt'}
             </button>
           </div>
         </>
@@ -904,7 +1091,8 @@ export default function UniversalPOS() {
             />
             <button
               onClick={sendToWhatsApp}
-              style={{ width: '100%', padding: '12px', background: '#28a745', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '15px', fontWeight: 'bold', marginBottom: '8px' }}
+              disabled={sendingPdf}
+              style={{ width: '100%', padding: '12px', background: '#28a745', color: '#fff', border: 'none', borderRadius: '4px', cursor: sendingPdf ? 'wait' : 'pointer', opacity: sendingPdf ? 0.7 : 1, fontSize: '15px', fontWeight: 'bold', marginBottom: '8px' }}
             >
               {activeCustomerPhone
                 ? `💬 Send Receipt + PDF to ${customerName.trim() || 'Customer'} (${activeCustomerPhone})`
@@ -912,7 +1100,8 @@ export default function UniversalPOS() {
             </button>
             <button
               onClick={sendToOwner}
-              style={{ width: '100%', padding: '12px', background: '#fff', color: '#28a745', border: '1px solid #28a745', borderRadius: '4px', cursor: 'pointer', fontSize: '15px', fontWeight: 'bold', marginBottom: '8px' }}
+              disabled={sendingPdf}
+              style={{ width: '100%', padding: '12px', background: '#fff', color: '#28a745', border: '1px solid #28a745', borderRadius: '4px', cursor: sendingPdf ? 'wait' : 'pointer', opacity: sendingPdf ? 0.7 : 1, fontSize: '15px', fontWeight: 'bold', marginBottom: '8px' }}
             >
               📱 Send Receipt + PDF to Store Owner {storeInfo.adminPhone ? `(${storeInfo.adminPhone})` : ''}
             </button>
