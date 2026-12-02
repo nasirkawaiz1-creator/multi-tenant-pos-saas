@@ -273,6 +273,299 @@ function buildPageNumbers(currentPage: number, totalPages: number): number[] {
   return pages;
 }
 
+function unwrapNestedJson(input: unknown, depth: number = 0): unknown {
+  if (depth > 5 || input === null || input === undefined) return input;
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+      try {
+        return unwrapNestedJson(JSON.parse(trimmed), depth + 1);
+      } catch {
+        return input;
+      }
+    }
+    return input;
+  }
+  if (Array.isArray(input)) {
+    if (input.length === 1) {
+      return unwrapNestedJson(input[0], depth + 1);
+    }
+    return input;
+  }
+  return input;
+}
+
+function extractBillScanPayload(rawInput: unknown): {
+  traderName: string;
+  parsedBillTotal: number | null;
+  items: ScannedBillItem[];
+} {
+  const unwrapped = unwrapNestedJson(rawInput);
+  const candidates: Record<string, unknown>[] = [];
+
+  const collectObjects = (node: unknown, depth: number = 0) => {
+    if (depth > 4 || !node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      node.forEach((el) => collectObjects(unwrapNestedJson(el), depth + 1));
+      return;
+    }
+    const rec = node as Record<string, unknown>;
+    candidates.push(rec);
+    for (const key of [
+      "product",
+      "data",
+      "result",
+      "output",
+      "body",
+      "json",
+      "bill",
+      "invoice",
+      "response",
+    ]) {
+      if (rec[key] !== undefined && rec[key] !== null) {
+        collectObjects(unwrapNestedJson(rec[key]), depth + 1);
+      }
+    }
+  };
+
+  collectObjects(unwrapped);
+
+  let traderName = "";
+  let parsedBillTotal: number | null = null;
+  let foundRawItems: unknown[] = [];
+
+  for (const obj of candidates) {
+    if (!traderName) {
+      const candidateTrader = String(
+        obj.supplier_name ??
+          obj.supplierName ??
+          obj.trader_name ??
+          obj.traderName ??
+          obj.vendor_name ??
+          obj.vendorName ??
+          obj.company_name ??
+          obj.shop_name ??
+          obj.manufacturer ??
+          obj.invoice_no ??
+          obj.invoiceNo ??
+          obj.bill_no ??
+          obj.billNo ??
+          ""
+      ).trim();
+      if (candidateTrader) traderName = candidateTrader;
+    }
+
+    if (parsedBillTotal === null) {
+      const billTotalRaw =
+        obj.total ??
+        obj.grand_total ??
+        obj.grandTotal ??
+        obj.net_total ??
+        obj.netTotal ??
+        obj.bill_total ??
+        obj.billTotal ??
+        null;
+      if (
+        billTotalRaw !== null &&
+        billTotalRaw !== undefined &&
+        String(billTotalRaw).trim() !== ""
+      ) {
+        parsedBillTotal = parseNumericValue(billTotalRaw, 0);
+      }
+    }
+
+    if (foundRawItems.length === 0) {
+      for (const listKey of [
+        "items",
+        "bill_items",
+        "billItems",
+        "products",
+        "line_items",
+        "lineItems",
+        "rows",
+        "entries",
+      ]) {
+        const maybeList = unwrapNestedJson(obj[listKey]);
+        if (Array.isArray(maybeList) && maybeList.length > 0) {
+          foundRawItems = maybeList;
+          break;
+        }
+      }
+    }
+  }
+
+  if (foundRawItems.length === 0 && Array.isArray(unwrapped)) {
+    foundRawItems = unwrapped;
+  }
+
+  const normalizedItems: ScannedBillItem[] = foundRawItems
+    .map((rawIt: unknown, idx: number) => {
+      const unwrappedIt = unwrapNestedJson(rawIt);
+      const it =
+        unwrappedIt && typeof unwrappedIt === "object"
+          ? (unwrappedIt as Record<string, unknown>)
+          : {};
+
+      const qtyNum = Math.max(
+        1,
+        parseInt(
+          String(
+            it.qty ??
+              it.quantity ??
+              it.stockQty ??
+              it.pcs ??
+              it.count ??
+              "1"
+          ),
+          10
+        ) || 1
+      );
+
+      const rawCost =
+        it.cost_price ??
+        it.costPrice ??
+        it.purchase_price ??
+        it.purchasePrice ??
+        it.wholesale_price ??
+        it.wholesalePrice ??
+        it.unit_price ??
+        it.unitPrice ??
+        it.rate ??
+        it.price;
+
+      const rawAmount =
+        it.amount ??
+        it.line_total ??
+        it.lineTotal ??
+        it.total_price ??
+        it.totalPrice ??
+        it.total;
+
+      let costNum = parseNumericValue(rawCost, 0);
+      const rawAmountNum = parseNumericValue(rawAmount, 0);
+
+      if (costNum <= 0 && rawAmountNum > 0 && qtyNum > 0) {
+        costNum = Math.round((rawAmountNum / qtyNum) * 100) / 100;
+      }
+
+      const lineAmountNum =
+        costNum > 0
+          ? Math.round(costNum * qtyNum * 100) / 100
+          : Math.round(rawAmountNum * 100) / 100;
+
+      const rawSale =
+        it.sale_price ?? it.salePrice ?? it.retail_price ?? it.retailPrice;
+      const saleNum =
+        rawSale !== undefined &&
+        rawSale !== null &&
+        String(rawSale).trim() !== ""
+          ? parseNumericValue(rawSale, costNum)
+          : costNum;
+
+      const itemName = String(
+        it.item ??
+          it.item_name ??
+          it.itemName ??
+          it.product_name ??
+          it.productName ??
+          it.product ??
+          it.description ??
+          it.title ??
+          it.name ??
+          ""
+      ).trim();
+
+      const itemSku = String(
+        it.barcode ??
+          it.sku ??
+          it.code ??
+          it.item_code ??
+          `POS-${Date.now().toString().slice(-5)}-${idx + 1}`
+      ).trim();
+
+      return {
+        name: itemName,
+        sku: itemSku,
+        costPrice: String(costNum),
+        salePrice: String(saleNum),
+        qty: qtyNum,
+        amount: lineAmountNum,
+      };
+    })
+    .filter((r) => r.name.length > 0);
+
+  if (normalizedItems.length === 0) {
+    for (const obj of candidates) {
+      const singleName = String(
+        obj.item ??
+          obj.item_name ??
+          obj.itemName ??
+          obj.product_name ??
+          obj.productName ??
+          obj.description ??
+          obj.title ??
+          obj.name ??
+          ""
+      ).trim();
+      const singleSku = String(
+        obj.barcode ?? obj.sku ?? obj.code ?? ""
+      ).trim();
+      if (!singleName && !singleSku) continue;
+
+      const singleQty = Math.max(
+        1,
+        parseInt(
+          String(
+            obj.qty ?? obj.quantity ?? obj.stockQty ?? "1"
+          ),
+          10
+        ) || 1
+      );
+      const rawSingleCost =
+        obj.cost_price ??
+        obj.costPrice ??
+        obj.purchase_price ??
+        obj.unit_price ??
+        obj.rate ??
+        obj.price;
+      const rawSingleAmt =
+        obj.amount ?? obj.line_total ?? obj.total ?? parsedBillTotal;
+
+      let singleCost = parseNumericValue(rawSingleCost, 0);
+      const singleAmtNum = parseNumericValue(rawSingleAmt, 0);
+      if (singleCost <= 0 && singleAmtNum > 0 && singleQty > 0) {
+        singleCost = Math.round((singleAmtNum / singleQty) * 100) / 100;
+      }
+      const finalAmt =
+        singleCost > 0
+          ? Math.round(singleCost * singleQty * 100) / 100
+          : Math.round(singleAmtNum * 100) / 100;
+
+      const rawSingleSale = obj.sale_price ?? obj.salePrice ?? singleCost;
+      const finalSale = parseNumericValue(rawSingleSale, singleCost);
+
+      normalizedItems.push({
+        name: singleName || "آئٹم",
+        sku: singleSku || `POS-${Math.floor(100000 + Math.random() * 900000)}`,
+        costPrice: String(singleCost),
+        salePrice: String(finalSale),
+        qty: singleQty,
+        amount: finalAmt,
+      });
+      break;
+    }
+  }
+
+  return {
+    traderName,
+    parsedBillTotal,
+    items: normalizedItems,
+  };
+}
+
 export default function InventoryPage() {
   const router = useRouter();
   const [products, setProducts] = useState<Product[]>([]);
@@ -1537,6 +1830,130 @@ export default function InventoryPage() {
     );
   }
 
+  async function scanBillBlobWithWebhook(blob: Blob) {
+    setScanningPhoto(true);
+    setScanDiagnostic("");
+    setScannedBillTotal(null);
+    setEditingIndex(null);
+    setError(
+      "📷 بل/اسٹاک کی تصویر محفوظ ہو رہی ہے اور آئٹمز نکالے جا رہے ہیں..."
+    );
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 25000);
+
+    try {
+      const formData = new FormData();
+      formData.append("image", blob, "wholesale-bill.jpg");
+      formData.append("file", blob, "wholesale-bill.jpg");
+      formData.append("scan_type", "wholesale_purchase_bill");
+      formData.append("tenant_id", activeTenantIdRef.current);
+      formData.append("tenantId", activeTenantIdRef.current);
+      formData.append("token", getToken() ?? "");
+
+      const res = await fetch(N8N_PRODUCT_SCAN_WEBHOOK_URL, {
+        method: "POST",
+        body: formData,
+        signal: controller.signal,
+      });
+
+      const rawText = await res.text();
+
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        setScanDiagnostic(
+          `HTTP ${res.status}: ${rawText.slice(0, 180) || "Upstream / Gateway error"}`
+        );
+        throw new Error("HTTP_502");
+      }
+
+      if (!res.ok) {
+        setScanDiagnostic(
+          `HTTP ${res.status}: ${rawText.slice(0, 180) || "Request failed"}`
+        );
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      let parsedRaw: unknown = rawText;
+      try {
+        parsedRaw = JSON.parse(rawText);
+      } catch {
+        setScanDiagnostic(`Invalid JSON (HTTP 200): ${rawText.slice(0, 180)}`);
+      }
+
+      const { traderName, parsedBillTotal, items: extractedItems } =
+        extractBillScanPayload(parsedRaw);
+
+      if (traderName) {
+        setSupplierOrBill(traderName);
+      }
+
+      if (extractedItems.length > 0) {
+        setScannedBillItems(extractedItems);
+        const computedSum = extractedItems.reduce((acc, r) => acc + r.amount, 0);
+        setScannedBillTotal(
+          computedSum > 0
+            ? computedSum
+            : parsedBillTotal && parsedBillTotal > 0
+            ? parsedBillTotal
+            : 0
+        );
+
+        const first = extractedItems[0];
+        if (first) {
+          setName(first.name);
+          setSku(first.sku);
+          setCostPrice(first.costPrice);
+          setSalePrice(first.salePrice);
+          setStockQty(String(first.qty));
+        }
+
+        stopCamera();
+        setScanDiagnostic(`HTTP 200: ${extractedItems.length} items extracted`);
+        setError(
+          `✔ بل کی تصویر محفوظ اور ${
+            traderName ? `${traderName} — ` : ""
+          }${extractedItems.length} آئٹمز ڈبوں اور نیچے بل لسٹ میں آ گئی ہیں۔`
+        );
+        return;
+      }
+
+      stopCamera();
+      setScanDiagnostic(`HTTP 200 (Empty items): ${rawText.slice(0, 180)}`);
+      setError(
+        "بل کی تصویر محفوظ ہے، لیکن آئٹم واضح نہیں پڑھی جا سکی — آپ آئٹم کا نام لکھ کر سیو کر سکتے ہیں یا تصویر دوبارہ اسکین کریں۔"
+      );
+      document.getElementById("manual-item-input")?.focus();
+    } catch (err) {
+      console.error("Wholesale scan error:", err);
+      stopCamera();
+      const is502OrTimeout =
+        err instanceof Error &&
+        (err.message === "HTTP_502" || err.name === "AbortError");
+      if (!scanDiagnostic) {
+        setScanDiagnostic(
+          `Fetch Error: ${
+            err instanceof Error ? err.message : "Network / Timeout Error"
+          }`
+        );
+      }
+      if (is502OrTimeout) {
+        setError(
+          "اسکین سرور عارضی طور پر مصروف ہے — بل کی تصویر محفوظ ہے، آئٹم کا نام اور ریٹ لکھ کر Save to STOCK دبا دیں۔"
+        );
+        document.getElementById("manual-item-input")?.focus();
+      } else {
+        setError(
+          `❌ اسکین رسپانس میں خرابی (${
+            err instanceof Error ? err.message : "نامعلوم"
+          }) — بل کی تصویر محفوظ ہے، آپ تفصیل براہِ راست لکھ کر سیو کر سکتے ہیں۔`
+        );
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
+      setScanningPhoto(false);
+    }
+  }
+
   async function captureAndScanWholesale() {
     if (!videoRef.current || scanningPhoto) return;
 
@@ -1550,326 +1967,49 @@ export default function InventoryPage() {
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
     try {
-      const capturedDataUrl = canvas.toDataURL("image/jpeg", 0.78);
+      const capturedDataUrl = canvas.toDataURL("image/jpeg", 0.82);
       persistBillImageDataUrl(capturedDataUrl);
     } catch {}
-
-    setScanningPhoto(true);
-    setScanDiagnostic("");
-    setScannedBillTotal(null);
-    setEditingIndex(null);
-    setError(
-      "📷 بل/اسٹاک کی تصویر محفوظ ہو رہی ہے اور آئٹمز نکالے جا رہے ہیں..."
-    );
 
     canvas.toBlob(
       async (blob) => {
         if (!blob) {
-          setScanningPhoto(false);
           stopCamera();
           setError("❌ تصویر کیپچر نہیں ہو سکی، دوبارہ کوشش کریں۔");
           return;
         }
-
-        const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), 20000);
-
-        try {
-          const formData = new FormData();
-          formData.append("image", blob, "wholesale-bill.jpg");
-          formData.append("scan_type", "wholesale_purchase_bill");
-          formData.append("tenant_id", activeTenantIdRef.current);
-          formData.append("tenantId", activeTenantIdRef.current);
-          formData.append("token", getToken() ?? "");
-
-          const res = await fetch(N8N_PRODUCT_SCAN_WEBHOOK_URL, {
-            method: "POST",
-            body: formData,
-            signal: controller.signal,
-          });
-
-          const rawText = await res.text();
-
-          if (res.status === 502 || res.status === 503 || res.status === 504) {
-            setScanDiagnostic(
-              `HTTP ${res.status}: ${rawText.slice(0, 180) || "Upstream / Gateway error"}`
-            );
-            throw new Error("HTTP_502");
-          }
-
-          if (!res.ok) {
-            setScanDiagnostic(
-              `HTTP ${res.status}: ${rawText.slice(0, 180) || "Request failed"}`
-            );
-            throw new Error(`HTTP ${res.status}`);
-          }
-
-          let payload: Record<string, unknown> = {};
-          try {
-            const parsed = JSON.parse(rawText);
-            payload = Array.isArray(parsed)
-              ? (parsed[0] as Record<string, unknown>) || {}
-              : (parsed as Record<string, unknown>) || {};
-          } catch {
-            setScanDiagnostic(`Invalid JSON (HTTP 200): ${rawText.slice(0, 180)}`);
-            payload = {};
-          }
-
-          const dataObj: Record<string, unknown> =
-            payload?.product && typeof payload.product === "object"
-              ? (payload.product as Record<string, unknown>)
-              : payload;
-
-          const traderName = String(
-            dataObj?.supplier_name ??
-              payload?.supplier_name ??
-              dataObj?.trader_name ??
-              payload?.trader_name ??
-              dataObj?.manufacturer ??
-              payload?.manufacturer ??
-              dataObj?.invoice_no ??
-              payload?.invoice_no ??
-              dataObj?.bill_no ??
-              payload?.bill_no ??
-              ""
-          ).trim();
-          if (traderName) {
-            setSupplierOrBill(traderName);
-          }
-
-          const billTotalRaw =
-            dataObj?.total ??
-            payload?.total ??
-            dataObj?.grand_total ??
-            payload?.grand_total ??
-            null;
-          const parsedBillTotal =
-            billTotalRaw !== null &&
-            billTotalRaw !== undefined &&
-            String(billTotalRaw).trim() !== ""
-              ? parseNumericValue(billTotalRaw, 0)
-              : null;
-
-          const rawItems = Array.isArray(dataObj?.items)
-            ? dataObj.items
-            : Array.isArray(dataObj?.bill_items)
-            ? dataObj.bill_items
-            : [];
-
-          if (rawItems.length > 0) {
-            const parsed: ScannedBillItem[] = rawItems
-              .map((rawIt: unknown, idx: number) => {
-                const it =
-                  rawIt && typeof rawIt === "object"
-                    ? (rawIt as Record<string, unknown>)
-                    : {};
-                const qtyNum = Math.max(
-                  1,
-                  parseInt(
-                    String(it?.qty ?? it?.quantity ?? it?.stockQty ?? "1"),
-                    10
-                  ) || 1
-                );
-
-                const rawCost =
-                  it?.cost_price ??
-                  it?.purchase_price ??
-                  it?.wholesale_price ??
-                  it?.rate ??
-                  it?.price;
-                const rawAmount = it?.amount ?? it?.line_total ?? it?.total;
-
-                let costNum = parseNumericValue(rawCost, 0);
-                const rawAmountNum = parseNumericValue(rawAmount, 0);
-
-                if (costNum <= 0 && rawAmountNum > 0 && qtyNum > 0) {
-                  costNum = Math.round((rawAmountNum / qtyNum) * 100) / 100;
-                }
-
-                const lineAmountNum =
-                  costNum > 0
-                    ? Math.round(costNum * qtyNum * 100) / 100
-                    : Math.round(rawAmountNum * 100) / 100;
-
-                const rawSale = it?.sale_price ?? it?.retail_price;
-                const saleNum =
-                  rawSale !== undefined && String(rawSale).trim() !== ""
-                    ? parseNumericValue(rawSale, costNum)
-                    : costNum;
-
-                return {
-                  name: String(
-                    it?.item ??
-                      it?.item_name ??
-                      it?.product_name ??
-                      it?.name ??
-                      ""
-                  ).trim(),
-                  sku: String(
-                    it?.barcode ??
-                      it?.sku ??
-                      it?.code ??
-                      `POS-${Date.now().toString().slice(-5)}-${idx + 1}`
-                  ).trim(),
-                  costPrice: String(costNum),
-                  salePrice: String(saleNum),
-                  qty: qtyNum,
-                  amount: lineAmountNum,
-                };
-              })
-              .filter((r: ScannedBillItem) => r.name.length > 0);
-
-            if (parsed.length > 0) {
-              setScannedBillItems(parsed);
-              const computedSum = parsed.reduce((acc, r) => acc + r.amount, 0);
-              setScannedBillTotal(
-                computedSum > 0
-                  ? computedSum
-                  : parsedBillTotal && parsedBillTotal > 0
-                  ? parsedBillTotal
-                  : 0
-              );
-
-              const first = parsed[0];
-              if (first) {
-                setName(first.name);
-                setSku(first.sku);
-                setCostPrice(first.costPrice);
-                setSalePrice(first.salePrice);
-                setStockQty(String(first.qty));
-              }
-              stopCamera();
-              setScanDiagnostic(`HTTP 200: ${parsed.length} items extracted`);
-              setError(
-                `✔ بل کی تصویر محفوظ اور ${
-                  traderName ? `${traderName} — ` : ""
-                }${parsed.length} آئٹمز ڈبوں میں آ گئی ہیں۔`
-              );
-              return;
-            }
-          }
-
-          const extractedName = String(
-            dataObj?.item ??
-              dataObj?.item_name ??
-              dataObj?.product_name ??
-              dataObj?.name ??
-              ""
-          ).trim();
-          const extractedSku = String(
-            dataObj?.barcode ?? dataObj?.sku ?? dataObj?.code ?? ""
-          ).trim();
-          const singleQty = Math.max(
-            1,
-            parseInt(
-              String(
-                dataObj?.qty ??
-                  payload?.qty ??
-                  dataObj?.quantity ??
-                  dataObj?.stockQty ??
-                  "1"
-              ),
-              10
-            ) || 1
-          );
-          const rawSingleCost =
-            dataObj?.cost_price ??
-            payload?.cost_price ??
-            dataObj?.purchase_price ??
-            dataObj?.rate ??
-            dataObj?.price;
-          const rawSingleAmount =
-            dataObj?.amount ?? payload?.amount ?? parsedBillTotal;
-
-          let singleCost = parseNumericValue(rawSingleCost, 0);
-          const rawSingleAmtNum = parseNumericValue(rawSingleAmount, 0);
-          if (singleCost <= 0 && rawSingleAmtNum > 0 && singleQty > 0) {
-            singleCost = Math.round((rawSingleAmtNum / singleQty) * 100) / 100;
-          }
-          const singleAmount =
-            singleCost > 0
-              ? Math.round(singleCost * singleQty * 100) / 100
-              : Math.round(rawSingleAmtNum * 100) / 100;
-
-          const extractedSale =
-            dataObj?.sale_price ?? payload?.sale_price ?? singleCost;
-
-          if (extractedName) setName(extractedName);
-          if (extractedSku) {
-            setSku(extractedSku);
-          } else if (extractedName && !sku.trim()) {
-            const genSku = `POS-${Math.floor(100000 + Math.random() * 900000)}`;
-            setSku(genSku);
-          }
-          if (singleCost > 0) setCostPrice(String(singleCost));
-          setSalePrice(String(parseNumericValue(extractedSale, singleCost)));
-          setStockQty(String(singleQty));
-          if (singleAmount > 0) {
-            setScannedBillTotal(singleAmount);
-          }
-
-          stopCamera();
-          if (extractedName || extractedSku) {
-            setScannedBillItems([
-              {
-                name: extractedName || "آئٹم",
-                sku:
-                  extractedSku ||
-                  `POS-${Math.floor(100000 + Math.random() * 900000)}`,
-                costPrice: String(singleCost),
-                salePrice: String(parseNumericValue(extractedSale, singleCost)),
-                qty: singleQty,
-                amount: singleAmount,
-              },
-            ]);
-            setScanDiagnostic("HTTP 200: 1 item extracted");
-            setError(
-              `✔ تصویر محفوظ اور آئٹم ڈبے میں آ گئی: ${
-                traderName ? `${traderName} — ` : ""
-              }${extractedName || "آئٹم"} | کوڈ: ${extractedSku || "-"}`
-            );
-          } else {
-            setScanDiagnostic(
-              `HTTP 200 (Empty items): ${rawText.slice(0, 180)}`
-            );
-            setError(
-              "بل کی تصویر محفوظ ہے، لیکن آئٹم واضح نہیں پڑھی جا سکی — آپ آئٹم کا نام لکھ کر سیو کر سکتے ہیں۔"
-            );
-            document.getElementById("manual-item-input")?.focus();
-          }
-        } catch (err) {
-          console.error("Wholesale scan error:", err);
-          stopCamera();
-          const is502OrTimeout =
-            err instanceof Error &&
-            (err.message === "HTTP_502" || err.name === "AbortError");
-          if (!scanDiagnostic) {
-            setScanDiagnostic(
-              `Fetch Error: ${
-                err instanceof Error ? err.message : "Network / Timeout Error"
-              }`
-            );
-          }
-          if (is502OrTimeout) {
-            setError(
-              "اسکین سرور عارضی طور پر مصروف ہے — بل کی تصویر محفوظ ہے، آئٹم کا نام اور ریٹ لکھ کر Save to STOCK دبا دیں۔"
-            );
-            document.getElementById("manual-item-input")?.focus();
-          } else {
-            setError(
-              `❌ اسکین رسپانس میں خرابی (${
-                err instanceof Error ? err.message : "نامعلوم"
-              }) — بل کی تصویر محفوظ ہے، آپ تفصیل براہِ راست لکھ کر سیو کر سکتے ہیں۔`
-            );
-          }
-        } finally {
-          window.clearTimeout(timeoutId);
-          setScanningPhoto(false);
-        }
+        await scanBillBlobWithWebhook(blob);
       },
       "image/jpeg",
-      0.78
+      0.82
     );
+  }
+
+  async function handleBillGalleryUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || scanningPhoto) return;
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (dataUrl) {
+        persistBillImageDataUrl(dataUrl);
+      }
+      await scanBillBlobWithWebhook(file);
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function handleRescanSavedBillImage() {
+    if (!savedBillImage || scanningPhoto) return;
+    try {
+      const res = await fetch(savedBillImage);
+      const blob = await res.blob();
+      await scanBillBlobWithWebhook(blob);
+    } catch {
+      setError("❌ محفوظ تصویر دوبارہ اسکین نہیں ہو سکی، نئی تصویر لیں۔");
+    }
   }
 
   async function saveWholesalePurchaseItem(params: {
@@ -2750,14 +2890,34 @@ export default function InventoryPage() {
                 >
                   {cameraOpen ? "Stop Camera" : "Scan Bill / Item"}
                 </Button>
+                <label className="cursor-pointer rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">
+                  {scanningPhoto ? "Scanning..." : "Upload Bill Photo"}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleBillGalleryUpload}
+                    disabled={scanningPhoto}
+                    className="hidden"
+                  />
+                </label>
               </div>
             </form>
 
             {savedBillImage && (
               <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
-                <div className="mb-1.5 flex items-center justify-between gap-2 text-xs text-slate-600">
-                  <span className="font-semibold">موجودہ بل کی تصویر (سیو ہوتے ہی ہٹ جائے گی)</span>
-                  <div className="flex items-center gap-3">
+                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                  <span className="font-semibold">
+                    موجودہ بل کی تصویر (سیو ہوتے ہی ہٹ جائے گی)
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={scanningPhoto}
+                      onClick={() => void handleRescanSavedBillImage()}
+                      className="rounded border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+                    >
+                      {scanningPhoto ? "Scanning..." : "↻ دوبارہ اسکین کریں"}
+                    </button>
                     <a
                       href={savedBillImage}
                       download={`bill-${todayDate}.jpg`}
