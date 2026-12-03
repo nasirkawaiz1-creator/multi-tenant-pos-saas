@@ -249,9 +249,15 @@ function parseNumericValue(raw: unknown, fallback: number = 0): number {
     return Number.isFinite(raw) ? raw : fallback;
   }
   if (raw === null || raw === undefined) return fallback;
-  const cleaned = String(raw).replace(/[^0-9.-]/g, "").trim();
-  if (!cleaned) return fallback;
-  const parsed = parseFloat(cleaned);
+  const str = String(raw)
+    .replace(/```[a-zA-Z]*|```/g, "")
+    .replace(/,/g, "")
+    .replace(/[^0-9.-]/g, "")
+    .trim();
+  if (!str) return fallback;
+  const match = str.match(/^-?\d+(\.\d+)?/);
+  if (!match) return fallback;
+  const parsed = parseFloat(match[0]);
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
@@ -269,15 +275,18 @@ function buildPageNumbers(currentPage: number, totalPages: number): number[] {
 }
 
 function unwrapNestedJson(input: unknown, depth: number = 0): unknown {
-  if (depth > 5 || input === null || input === undefined) return input;
+  if (depth > 6 || input === null || input === undefined) return input;
   if (typeof input === "string") {
-    const trimmed = input.trim();
+    const cleaned = input
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
     if (
-      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+      (cleaned.startsWith("{") && cleaned.endsWith("}")) ||
+      (cleaned.startsWith("[") && cleaned.endsWith("]"))
     ) {
       try {
-        return unwrapNestedJson(JSON.parse(trimmed), depth + 1);
+        return unwrapNestedJson(JSON.parse(cleaned), depth + 1);
       } catch {
         return input;
       }
@@ -302,7 +311,7 @@ function extractBillScanPayload(rawInput: unknown): {
   const candidates: Record<string, unknown>[] = [];
 
   const collectObjects = (node: unknown, depth: number = 0) => {
-    if (depth > 4 || !node || typeof node !== "object") return;
+    if (depth > 5 || !node || typeof node !== "object") return;
     if (Array.isArray(node)) {
       node.forEach((el) => collectObjects(unwrapNestedJson(el), depth + 1));
       return;
@@ -319,6 +328,8 @@ function extractBillScanPayload(rawInput: unknown): {
       "bill",
       "invoice",
       "response",
+      "text",
+      "content",
     ]) {
       if (rec[key] !== undefined && rec[key] !== null) {
         collectObjects(unwrapNestedJson(rec[key]), depth + 1);
@@ -468,6 +479,7 @@ function extractBillScanPayload(rawInput: unknown): {
           it.productName ??
           it.product ??
           it.description ??
+          it.particulars ??
           it.title ??
           it.name ??
           ""
@@ -501,6 +513,7 @@ function extractBillScanPayload(rawInput: unknown): {
           obj.product_name ??
           obj.productName ??
           obj.description ??
+          obj.particulars ??
           obj.title ??
           obj.name ??
           ""
@@ -513,9 +526,7 @@ function extractBillScanPayload(rawInput: unknown): {
       const singleQty = Math.max(
         1,
         parseInt(
-          String(
-            obj.qty ?? obj.quantity ?? obj.stockQty ?? "1"
-          ),
+          String(obj.qty ?? obj.quantity ?? obj.stockQty ?? "1"),
           10
         ) || 1
       );
@@ -1933,6 +1944,7 @@ export default function InventoryPage() {
           body: JSON.stringify({
             name: cleanName,
             sku: cleanSku,
+            costPrice: effectiveUnitCost,
             price: String(parsedSale),
             stockQty: nextStockQty,
             tenantId: cleanTenant,
@@ -2548,10 +2560,13 @@ export default function InventoryPage() {
       />
 
       {(error || scanDiagnostic) && (
-        <div className="mb-4 space-y-1 rounded-md border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-800">
+        <div
+          dir="rtl"
+          className="mb-4 space-y-1 rounded-md border border-slate-200 bg-slate-50 px-4 py-3 text-right text-sm text-slate-800"
+        >
           {error && <p>{error}</p>}
           {scanDiagnostic && (
-            <p className="font-mono text-xs text-amber-800">
+            <p dir="ltr" className="text-left font-mono text-xs text-amber-800">
               Diagnostic: {scanDiagnostic}
             </p>
           )}
@@ -2624,7 +2639,7 @@ export default function InventoryPage() {
               <CardTitle>
                 DAILY SALE ({filteredDailySales.length})
               </CardTitle>
-              <p className="mt-1 text-xs text-slate-600">
+              <p dir="rtl" className="mt-1 text-right text-xs text-slate-600">
                 چیک آؤٹ سے بننے والے بل اور بیچی گئی آئٹمز کی روزانہ تفصیل DAILY SALE کے نیچے آتی ہے — STOCK میں نہیں جاتی۔
               </p>
             </div>
@@ -2641,7 +2656,7 @@ export default function InventoryPage() {
         <CardContent className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <label className="text-xs font-semibold text-slate-700">
+              <label dir="rtl" className="text-xs font-semibold text-slate-700">
                 تاریخ منتخب کریں:
               </label>
               <Input
@@ -2685,7 +2700,7 @@ export default function InventoryPage() {
           </div>
 
           {filteredDailySales.length === 0 ? (
-            <p className="text-sm text-slate-500">
+            <p dir="rtl" className="text-right text-sm text-slate-500">
               اس تاریخ ({saleFilterDate || "تمام"}) کے لیے ابھی کوئی سیل ریکارڈ نہیں آیا۔ چیک آؤٹ سے بل بنائیں تو تفصیل یہاں DAILY SALE کے نیچے آ جائے گی۔
             </p>
           ) : (
@@ -2875,7 +2890,7 @@ export default function InventoryPage() {
             </form>
 
             {savedBillImage && (
-              <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+              <div dir="rtl" className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-right">
                 <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                   <span className="font-semibold">
                     موجودہ بل کی تصویر (اسکین ہوتے ہی آئٹمز STOCK میں ایڈ ہو جاتی ہیں)
@@ -3142,7 +3157,7 @@ export default function InventoryPage() {
               <CardTitle>
                 STOCK ({filteredProducts.length})
               </CardTitle>
-              <p className="mt-1 text-xs text-slate-500">
+              <p dir="rtl" className="mt-1 text-right text-xs text-slate-500">
                 یہاں صرف موجودہ دکان کی STOCK کی انٹری/تفصیل آتی ہے — سیل آئٹمز STOCK میں نہیں جاتیں۔
               </p>
               <p className="mt-1 text-xs font-medium text-slate-600">
@@ -3499,8 +3514,9 @@ export default function InventoryPage() {
 
                 {khataModalMode === "new_customer" && (
                   <form
+                    dir="rtl"
                     onSubmit={handleCreateCustomerKhata}
-                    className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/50 p-4"
+                    className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/50 p-4 text-right"
                   >
                     <div className="flex items-center justify-between">
                       <h3 className="text-sm font-bold text-slate-900">
@@ -3599,8 +3615,9 @@ export default function InventoryPage() {
                 {(khataModalMode === "received" ||
                   khataModalMode === "udhaar") && (
                   <form
+                    dir="rtl"
                     onSubmit={handleRecordCustomerTx}
-                    className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4"
+                    className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-right"
                   >
                     <div className="flex items-center justify-between">
                       <h3 className="text-sm font-bold text-slate-900">
@@ -3694,7 +3711,10 @@ export default function InventoryPage() {
                 )}
 
                 {filteredCustomers.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500">
+                  <div
+                    dir="rtl"
+                    className="rounded-lg border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500"
+                  >
                     ابھی کوئی کسٹمر کھاتہ موجود نہیں ہے۔ نیا کسٹمر بنانے کے لیے{" "}
                     <strong>+ New customer</strong> دبائیں۔
                   </div>
@@ -3752,7 +3772,10 @@ export default function InventoryPage() {
                 )}
 
                 {activeCustomer && activeCustomer.transactions.length > 0 && (
-                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+                  <div
+                    dir="rtl"
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-right"
+                  >
                     <div className="mb-2 flex items-center justify-between">
                       <p className="text-xs font-bold text-slate-800">
                         {activeCustomer.name} — لین دین کی تفصیل (
