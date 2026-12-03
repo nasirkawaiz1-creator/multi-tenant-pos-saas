@@ -662,6 +662,23 @@ export default function InventoryPage() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
+  function lookupUnitCost(
+    productId: string | undefined,
+    productSku: string | undefined,
+    fallbackSalePrice: number,
+    costMapArg: Record<string, number> = productCostMapRef.current
+  ): number {
+    if (productId) {
+      const byId = costMapArg[`id:${productId}`];
+      if (byId !== undefined) return byId;
+    }
+    if (productSku) {
+      const bySku = costMapArg[`sku:${productSku.toLowerCase()}`];
+      if (bySku !== undefined) return bySku;
+    }
+    return fallbackSalePrice;
+  }
+
   function isCheckoutOrSaleProductItem(
     p: Product,
     costMapArg: Record<string, number> = productCostMapRef.current
@@ -1438,23 +1455,6 @@ export default function InventoryPage() {
     });
   }
 
-  function lookupUnitCost(
-    productId: string | undefined,
-    productSku: string | undefined,
-    fallbackSalePrice: number,
-    costMapArg: Record<string, number> = productCostMapRef.current
-  ): number {
-    if (productId) {
-      const byId = costMapArg[`id:${productId}`];
-      if (byId !== undefined) return byId;
-    }
-    if (productSku) {
-      const bySku = costMapArg[`sku:${productSku.toLowerCase()}`];
-      if (bySku !== undefined) return bySku;
-    }
-    return fallbackSalePrice;
-  }
-
   function collectBarcodeEntry(
     rawCode: string,
     channel: DeviceChannel = selectedChannel
@@ -1826,188 +1826,6 @@ export default function InventoryPage() {
     );
   }
 
-  async function scanBillBlobWithWebhook(blob: Blob) {
-    setScanningPhoto(true);
-    setScanDiagnostic("");
-    setScannedBillTotal(null);
-    setEditingIndex(null);
-    setError(
-      "📷 بل/اسٹاک کی تصویر محفوظ ہو رہی ہے اور آئٹمز نکالے جا رہے ہیں..."
-    );
-
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 25000);
-
-    try {
-      const formData = new FormData();
-      formData.append("image", blob, "wholesale-bill.jpg");
-      formData.append("file", blob, "wholesale-bill.jpg");
-      formData.append("scan_type", "wholesale_purchase_bill");
-      formData.append("tenant_id", activeTenantIdRef.current);
-      formData.append("tenantId", activeTenantIdRef.current);
-      formData.append("token", getToken() ?? "");
-
-      const res = await fetch(N8N_PRODUCT_SCAN_WEBHOOK_URL, {
-        method: "POST",
-        body: formData,
-        signal: controller.signal,
-      });
-
-      const rawText = await res.text();
-
-      if (res.status === 502 || res.status === 503 || res.status === 504) {
-        setScanDiagnostic(
-          `HTTP ${res.status}: ${rawText.slice(0, 180) || "Upstream / Gateway error"}`
-        );
-        throw new Error("HTTP_502");
-      }
-
-      if (!res.ok) {
-        setScanDiagnostic(
-          `HTTP ${res.status}: ${rawText.slice(0, 180) || "Request failed"}`
-        );
-        throw new Error(`HTTP ${res.status}`);
-      }
-
-      let parsedRaw: unknown = rawText;
-      try {
-        parsedRaw = JSON.parse(rawText);
-      } catch {
-        setScanDiagnostic(`Invalid JSON (HTTP 200): ${rawText.slice(0, 180)}`);
-      }
-
-      const { traderName, parsedBillTotal, items: extractedItems } =
-        extractBillScanPayload(parsedRaw);
-
-      if (traderName) {
-        setSupplierOrBill(traderName);
-      }
-
-      if (extractedItems.length > 0) {
-        setScannedBillItems(extractedItems);
-        const computedSum = extractedItems.reduce((acc, r) => acc + r.amount, 0);
-        setScannedBillTotal(
-          computedSum > 0
-            ? computedSum
-            : parsedBillTotal && parsedBillTotal > 0
-            ? parsedBillTotal
-            : 0
-        );
-
-        const first = extractedItems[0];
-        if (first) {
-          setName(first.name);
-          setSku(first.sku);
-          setCostPrice(first.costPrice);
-          setSalePrice(first.salePrice);
-          setStockQty(String(first.qty));
-        }
-
-        stopCamera();
-        setScanDiagnostic(`HTTP 200: ${extractedItems.length} items extracted`);
-        setError(
-          `✔ بل کی تصویر محفوظ اور ${
-            traderName ? `${traderName} — ` : ""
-          }${extractedItems.length} آئٹمز ڈبوں اور نیچے بل لسٹ میں آ گئی ہیں۔`
-        );
-        return;
-      }
-
-      stopCamera();
-      setScanDiagnostic(`HTTP 200 (Empty items): ${rawText.slice(0, 180)}`);
-      setError(
-        "بل کی تصویر محفوظ ہے، لیکن آئٹم واضح نہیں پڑھی جا سکی — آپ آئٹم کا نام لکھ کر سیو کر سکتے ہیں یا تصویر دوبارہ اسکین کریں۔"
-      );
-      document.getElementById("manual-item-input")?.focus();
-    } catch (err) {
-      console.error("Wholesale scan error:", err);
-      stopCamera();
-      const is502OrTimeout =
-        err instanceof Error &&
-        (err.message === "HTTP_502" || err.name === "AbortError");
-      setScanDiagnostic((prev) =>
-        prev
-          ? prev
-          : `Fetch Error: ${
-              err instanceof Error ? err.message : "Network / Timeout Error"
-            }`
-      );
-      if (is502OrTimeout) {
-        setError(
-          "اسکین سرور عارضی طور پر مصروف ہے — بل کی تصویر محفوظ ہے، آئٹم کا نام اور ریٹ لکھ کر Save to STOCK دبا دیں۔"
-        );
-        document.getElementById("manual-item-input")?.focus();
-      } else {
-        setError(
-          `❌ اسکین رسپانس میں خرابی (${
-            err instanceof Error ? err.message : "نامعلوم"
-          }) — بل کی تصویر محفوظ ہے، آپ تفصیل براہِ راست لکھ کر سیو کر سکتے ہیں۔`
-        );
-      }
-    } finally {
-      window.clearTimeout(timeoutId);
-      setScanningPhoto(false);
-    }
-  }
-
-  async function captureAndScanWholesale() {
-    if (!videoRef.current || scanningPhoto) return;
-
-    const video = videoRef.current;
-    const canvas = canvasRef.current || document.createElement("canvas");
-    canvas.width = video.videoWidth || 1280;
-    canvas.height = video.videoHeight || 720;
-
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-    try {
-      const capturedDataUrl = canvas.toDataURL("image/jpeg", 0.82);
-      persistBillImageDataUrl(capturedDataUrl);
-    } catch {}
-
-    canvas.toBlob(
-      async (blob) => {
-        if (!blob) {
-          stopCamera();
-          setError("❌ تصویر کیپچر نہیں ہو سکی، دوبارہ کوشش کریں۔");
-          return;
-        }
-        await scanBillBlobWithWebhook(blob);
-      },
-      "image/jpeg",
-      0.82
-    );
-  }
-
-  async function handleBillGalleryUpload(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file || scanningPhoto) return;
-
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = typeof reader.result === "string" ? reader.result : "";
-      if (dataUrl) {
-        persistBillImageDataUrl(dataUrl);
-      }
-      await scanBillBlobWithWebhook(file);
-    };
-    reader.readAsDataURL(file);
-  }
-
-  async function handleRescanSavedBillImage() {
-    if (!savedBillImage || scanningPhoto) return;
-    try {
-      const res = await fetch(savedBillImage);
-      const blob = await res.blob();
-      await scanBillBlobWithWebhook(blob);
-    } catch {
-      setError("❌ محفوظ تصویر دوبارہ اسکین نہیں ہو سکی، نئی تصویر لیں۔");
-    }
-  }
-
   async function saveWholesalePurchaseItem(params: {
     itemName: string;
     itemSku: string;
@@ -2164,18 +1982,14 @@ export default function InventoryPage() {
     }
   }
 
-  async function handleAddAllScannedBillItems() {
-    if (scannedBillItems.length === 0 || savingStock) return;
+  async function autoAddScannedItemsToStock(
+    items: ScannedBillItem[],
+    billLabel: string
+  ) {
     setSavingStock(true);
-    setError(
-      "⏳ بل کی تمام آئٹمز STOCK اور Purchase Ledger میں محفوظ کی جا رہی ہیں..."
-    );
     try {
-      const activeBillLabel = supplierOrBill.trim() || "Scanned Stock Bill";
-      let failCount = 0;
-      let lastBackendErr = "";
-
-      for (const row of scannedBillItems) {
+      let addedCount = 0;
+      for (const row of items) {
         const res = await saveWholesalePurchaseItem({
           itemName: row.name,
           itemSku: row.sku,
@@ -2183,43 +1997,197 @@ export default function InventoryPage() {
           itemSalePrice: row.salePrice,
           itemQty: row.qty,
           itemAmount: row.amount,
-          billLabel: activeBillLabel,
+          billLabel,
         });
-        if (!res.saved) {
-          failCount++;
-          lastBackendErr = res.backendError || "Not saved";
-        } else if (res.backendError) {
-          failCount++;
-          lastBackendErr = res.backendError;
+        if (res.saved) {
+          addedCount++;
         }
       }
-
-      setScannedBillItems([]);
-      setScannedBillTotal(null);
-      setEditingIndex(null);
-      setSupplierOrBill("");
-      setName("");
-      setSku("");
-      setCostPrice("");
-      setSalePrice("");
-      setStockQty("100");
-      clearSavedBillImage();
       setActiveLedgerTab("purchase");
-
-      if (failCount === 0) {
-        setError(
-          `✔ "${activeBillLabel}" کے بل کی تمام آئٹمز STOCK میں سیو ہو گئیں اور بل اسکرین سے صاف کر دیا گیا ہے — اب نیا بل اسکین کریں۔`
-        );
-      } else {
-        setError(
-          `✔ آئٹمز لوکل STOCK / Purchase Ledger میں محفوظ ہو گئیں اور بل صاف ہو گیا (سرور سنک نوٹ: ${lastBackendErr})۔`
-        );
-      }
-    } catch (err) {
-      console.error("Failed to save scanned bill items", err);
-      setError("❌ بل کی آئٹمز سیو کرنے میں خرابی ہوئی۔");
+      setError(
+        `✔ بل اسکین ہو گیا اور ${addedCount} آئٹمز خود بخود STOCK میں ایڈ ہو گئیں!`
+      );
     } finally {
       setSavingStock(false);
+    }
+  }
+
+  async function scanBillBlobWithWebhook(blob: Blob) {
+    setScanningPhoto(true);
+    setScanDiagnostic("");
+    setScannedBillTotal(null);
+    setEditingIndex(null);
+    setError(
+      "📷 بل اسکین ہو رہا ہے اور آئٹمز نکال کر اسٹاک میں ایڈ کیے جا رہے ہیں..."
+    );
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 25000);
+
+    try {
+      const formData = new FormData();
+      formData.append("image", blob, "wholesale-bill.jpg");
+      formData.append("file", blob, "wholesale-bill.jpg");
+      formData.append("scan_type", "wholesale_purchase_bill");
+      formData.append("tenant_id", activeTenantIdRef.current);
+      formData.append("tenantId", activeTenantIdRef.current);
+      formData.append("token", getToken() ?? "");
+
+      const res = await fetch(N8N_PRODUCT_SCAN_WEBHOOK_URL, {
+        method: "POST",
+        body: formData,
+        signal: controller.signal,
+      });
+
+      const rawText = await res.text();
+
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        setScanDiagnostic(
+          `HTTP ${res.status}: ${rawText.slice(0, 180) || "Upstream / Gateway error"}`
+        );
+        throw new Error("HTTP_502");
+      }
+
+      if (!res.ok) {
+        setScanDiagnostic(
+          `HTTP ${res.status}: ${rawText.slice(0, 180) || "Request failed"}`
+        );
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      let parsedRaw: unknown = rawText;
+      try {
+        parsedRaw = JSON.parse(rawText);
+      } catch {
+        setScanDiagnostic(`Invalid JSON (HTTP 200): ${rawText.slice(0, 180)}`);
+      }
+
+      const { traderName, parsedBillTotal, items: extractedItems } =
+        extractBillScanPayload(parsedRaw);
+
+      const resolvedBillLabel = traderName || supplierOrBill.trim() || "Scanned Bill";
+      if (traderName) {
+        setSupplierOrBill(traderName);
+      }
+
+      if (extractedItems.length > 0) {
+        setScannedBillItems(extractedItems);
+        const computedSum = extractedItems.reduce((acc, r) => acc + r.amount, 0);
+        setScannedBillTotal(
+          computedSum > 0
+            ? computedSum
+            : parsedBillTotal && parsedBillTotal > 0
+            ? parsedBillTotal
+            : 0
+        );
+
+        const first = extractedItems[0];
+        if (first) {
+          setName(first.name);
+          setSku(first.sku);
+          setCostPrice(first.costPrice);
+          setSalePrice(first.salePrice);
+          setStockQty(String(first.qty));
+        }
+
+        stopCamera();
+        setScanDiagnostic(`HTTP 200: ${extractedItems.length} items auto-added to STOCK`);
+        await autoAddScannedItemsToStock(extractedItems, resolvedBillLabel);
+        return;
+      }
+
+      stopCamera();
+      setScanDiagnostic(`HTTP 200 (Empty items): ${rawText.slice(0, 180)}`);
+      setError(
+        "بل کی تصویر محفوظ ہے، لیکن آئٹم واضح نہیں پڑھی جا سکی — آپ دوبارہ اسکین کر سکتے ہیں یا نام لکھ کر سیو کر سکتے ہیں۔"
+      );
+      document.getElementById("manual-item-input")?.focus();
+    } catch (err) {
+      console.error("Wholesale scan error:", err);
+      stopCamera();
+      const is502OrTimeout =
+        err instanceof Error &&
+        (err.message === "HTTP_502" || err.name === "AbortError");
+      setScanDiagnostic((prev) =>
+        prev
+          ? prev
+          : `Fetch Error: ${
+              err instanceof Error ? err.message : "Network / Timeout Error"
+            }`
+      );
+      if (is502OrTimeout) {
+        setError(
+          "اسکین سرور عارضی طور پر مصروف ہے — دوبارہ اسکین کریں یا آئٹم کا نام اور ریٹ لکھ کر Save to STOCK دبا دیں۔"
+        );
+        document.getElementById("manual-item-input")?.focus();
+      } else {
+        setError(
+          `❌ اسکین رسپانس میں خرابی (${
+            err instanceof Error ? err.message : "نامعلوم"
+          }) — دوبارہ اسکین کریں یا تفصیل براہِ راست لکھ کر سیو کریں۔`
+        );
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
+      setScanningPhoto(false);
+    }
+  }
+
+  async function captureAndScanWholesale() {
+    if (!videoRef.current || scanningPhoto) return;
+
+    const video = videoRef.current;
+    const canvas = canvasRef.current || document.createElement("canvas");
+    canvas.width = video.videoWidth || 1280;
+    canvas.height = video.videoHeight || 720;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    try {
+      const capturedDataUrl = canvas.toDataURL("image/jpeg", 0.82);
+      persistBillImageDataUrl(capturedDataUrl);
+    } catch {}
+
+    canvas.toBlob(
+      async (blob) => {
+        if (!blob) {
+          stopCamera();
+          setError("❌ تصویر کیپچر نہیں ہو سکی، دوبارہ کوشش کریں۔");
+          return;
+        }
+        await scanBillBlobWithWebhook(blob);
+      },
+      "image/jpeg",
+      0.82
+    );
+  }
+
+  async function handleBillGalleryUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || scanningPhoto) return;
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (dataUrl) {
+        persistBillImageDataUrl(dataUrl);
+      }
+      await scanBillBlobWithWebhook(file);
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function handleRescanSavedBillImage() {
+    if (!savedBillImage || scanningPhoto) return;
+    try {
+      const res = await fetch(savedBillImage);
+      const blob = await res.blob();
+      await scanBillBlobWithWebhook(blob);
+    } catch {
+      setError("❌ محفوظ تصویر دوبارہ اسکین نہیں ہو سکی، نئی تصویر لیں۔");
     }
   }
 
@@ -2910,7 +2878,7 @@ export default function InventoryPage() {
               <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
                 <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                   <span className="font-semibold">
-                    موجودہ بل کی تصویر (سیو ہوتے ہی ہٹ جائے گی)
+                    موجودہ بل کی تصویر (اسکین ہوتے ہی آئٹمز STOCK میں ایڈ ہو جاتی ہیں)
                   </span>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -2983,13 +2951,6 @@ export default function InventoryPage() {
                       <strong>{formatMoney(displayScannedTotal)}</strong>
                     </p>
                   </div>
-                  <Button
-                    type="button"
-                    disabled={savingStock}
-                    onClick={handleAddAllScannedBillItems}
-                  >
-                    {savingStock ? "Adding..." : "Add All Items"}
-                  </Button>
                 </div>
 
                 <div className="space-y-2">
