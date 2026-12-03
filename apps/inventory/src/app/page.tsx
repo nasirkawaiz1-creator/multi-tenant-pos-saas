@@ -168,11 +168,6 @@ function extractRecordTenantId(obj: unknown): string {
   return sanitizeTenantId(raw);
 }
 
-/**
- * سخت قانون: اگر ریکارڈ میں کوئی دکان/ٹیننٹ آئی ڈی موجود ہے تو وہ
- * موجودہ دکان (activeTenantKey) کے عین مطابق ہونی چاہیے۔
- * اگر مختلف ہو تو فوراً false لوٹائے گا تاکہ دوسری دکان کا ڈیٹا مکس نہ ہو۔
- */
 function belongsToActiveTenant(obj: unknown, activeTenantKey: string): boolean {
   const cleanActive = sanitizeTenantId(activeTenantKey);
   if (!cleanActive) return true;
@@ -1322,7 +1317,7 @@ export default function InventoryPage() {
 
   function handleBarcodeLookup(rawSku: string) {
     setSku(rawSku);
-    const match = products.find(
+    const match = productsRef.current.find(
       (p) => p.sku && p.sku.toLowerCase() === rawSku.trim().toLowerCase()
     );
     if (match) {
@@ -1438,6 +1433,7 @@ export default function InventoryPage() {
       if (productId) next[`id:${productId}`] = unitCost;
       if (productSku) next[`sku:${productSku.toLowerCase()}`] = unitCost;
       safeJsonWrite(storageKey, next);
+      productCostMapRef.current = next;
       return next;
     });
   }
@@ -1465,7 +1461,7 @@ export default function InventoryPage() {
   ) {
     const cleanCode = rawCode.trim();
     if (!cleanCode) return;
-    const found = products.find(
+    const found = productsRef.current.find(
       (p) =>
         (p.sku && p.sku.toLowerCase() === cleanCode.toLowerCase()) ||
         p.id === cleanCode
@@ -1585,7 +1581,7 @@ export default function InventoryPage() {
     const activeDate = params.dateStr || getTodayDateStr(now);
     const qNum = Math.max(1, Number(params.qty) || 1);
     const sPrice = Math.max(0, Number(params.salePrice) || 0);
-    const matchedProd = products.find(
+    const matchedProd = productsRef.current.find(
       (p) =>
         p.name.trim().toLowerCase() === cleanName.toLowerCase() ||
         (params.sku &&
@@ -1929,13 +1925,13 @@ export default function InventoryPage() {
       const is502OrTimeout =
         err instanceof Error &&
         (err.message === "HTTP_502" || err.name === "AbortError");
-      if (!scanDiagnostic) {
-        setScanDiagnostic(
-          `Fetch Error: ${
-            err instanceof Error ? err.message : "Network / Timeout Error"
-          }`
-        );
-      }
+      setScanDiagnostic((prev) =>
+        prev
+          ? prev
+          : `Fetch Error: ${
+              err instanceof Error ? err.message : "Network / Timeout Error"
+            }`
+      );
       if (is502OrTimeout) {
         setError(
           "اسکین سرور عارضی طور پر مصروف ہے — بل کی تصویر محفوظ ہے، آئٹم کا نام اور ریٹ لکھ کر Save to STOCK دبا دیں۔"
@@ -2023,6 +2019,10 @@ export default function InventoryPage() {
   }): Promise<{ saved: boolean; backendError?: string }> {
     const cleanTenant = sanitizeTenantId(activeTenantIdRef.current) || "default";
     const cleanName = params.itemName.trim();
+    if (!cleanName) {
+      return { saved: false, backendError: "Empty item name" };
+    }
+
     const cleanSku =
       params.itemSku.trim() || `SKU-${Math.floor(1000 + Math.random() * 9000)}`;
     const parsedCost = parseNumericValue(params.itemCostPrice.trim(), 0);
@@ -2046,7 +2046,7 @@ export default function InventoryPage() {
         ? Math.round(params.itemAmount * 100) / 100
         : 0;
 
-    const existingProduct = products.find(
+    const existingProduct = productsRef.current.find(
       (p) => p.sku && p.sku.toLowerCase() === cleanSku.toLowerCase()
     );
     const nextStockQty =
@@ -2185,7 +2185,10 @@ export default function InventoryPage() {
           itemAmount: row.amount,
           billLabel: activeBillLabel,
         });
-        if (res.backendError) {
+        if (!res.saved) {
+          failCount++;
+          lastBackendErr = res.backendError || "Not saved";
+        } else if (res.backendError) {
           failCount++;
           lastBackendErr = res.backendError;
         }
@@ -2205,7 +2208,7 @@ export default function InventoryPage() {
 
       if (failCount === 0) {
         setError(
-          `✔ "${activeBillLabel}" کے بل کی تمام آئٹمز سیو ہو گئیں اور بل اسکرین سے صاف کر دیا گیا ہے — اب نیا بل اسکین کریں۔`
+          `✔ "${activeBillLabel}" کے بل کی تمام آئٹمز STOCK میں سیو ہو گئیں اور بل اسکرین سے صاف کر دیا گیا ہے — اب نیا بل اسکین کریں۔`
         );
       } else {
         setError(
@@ -2352,7 +2355,7 @@ export default function InventoryPage() {
   };
 
   function exportToCSV() {
-    if (products.length === 0) {
+    if (productsRef.current.length === 0) {
       alert("No items available to export.");
       return;
     }
@@ -3467,318 +3470,368 @@ export default function InventoryPage() {
                   <button
                     type="button"
                     onClick={handleTopWhatsAppReminderClick}
-                    className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-rose-200 bg-[#f9ecea] px-4 py-2.5 text-sm font-semibold text-rose-950 transition hover:bg-rose-100"
+                    className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-rose-200 bg-[#f9ecea] px-4 py-2.5 text-sm font-semibold text-rose-700 hover:bg-rose-100"
                   >
-                    <span>💬</span>
-                    <span>
-                      {activeCustomer
-                        ? `Remind on WhatsApp (${activeCustomer.name})`
-                        : "Remind on WhatsApp"}
-                    </span>
+                    <span>💬 WhatsApp reminder</span>
+                  </button>
+                </div>
+
+                <div className="relative">
+                  <Input
+                    value={khataSearch}
+                    onChange={(e) => setKhataSearch(e.target.value)}
+                    placeholder="Search customer by name, phone, or area"
+                    className="bg-slate-50"
+                  />
+                </div>
+
+                <div className="grid grid-cols-3 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewCustDate(getTodayDateStr());
+                      setKhataModalMode("new_customer");
+                    }}
+                    className="rounded-lg border border-blue-200 bg-[#f2f6ff] px-3 py-2.5 text-center text-xs font-bold text-blue-700 hover:bg-blue-100"
+                  >
+                    + New customer
                   </button>
 
-                  <div className="mt-3">
-                    <Input
-                      value={khataSearch}
-                      onChange={(e) => setKhataSearch(e.target.value)}
-                      placeholder="Find customer (نام، موبائل یا ایڈریس تلاش کریں)..."
-                      className="bg-white"
-                    />
-                  </div>
-
-                  <div className="mt-3 space-y-2">
-                    {filteredCustomers.length === 0 ? (
-                      <p className="py-4 text-center text-xs text-slate-500">
-                        ابھی کوئی کسٹمر ایڈ نہیں ہے۔ اوپر &quot;Remind on WhatsApp&quot; یا نیچے &quot;+ Customer (نیا کھاتہ)&quot; سے کسٹمر شامل کریں۔
-                      </p>
-                    ) : (
-                      filteredCustomers.map((cust) => {
-                        const isSelected = activeCustomer?.id === cust.id;
-                        return (
-                          <div
-                            key={cust.id}
-                            onClick={() => setSelectedCustomerId(cust.id)}
-                            className={`flex cursor-pointer items-center justify-between rounded-lg border bg-white p-3 transition ${
-                              isSelected
-                                ? "border-emerald-600 ring-1 ring-emerald-600"
-                                : "border-slate-200 hover:border-slate-300"
-                            }`}
-                          >
-                            <div className="flex items-center gap-3">
-                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-bold text-slate-700">
-                                {getInitials(cust.name)}
-                              </div>
-                              <div>
-                                <p className="text-sm font-semibold text-slate-900">
-                                  {cust.name}
-                                </p>
-                                <p className="text-xs text-slate-500">
-                                  {cust.phone || "No phone"}
-                                  {cust.address ? ` • ${cust.address}` : ""} • Last:{" "}
-                                  {cust.lastDate}
-                                </p>
-                              </div>
-                            </div>
-
-                            <div className="flex items-center gap-2">
-                              <span
-                                className={`text-sm font-bold ${
-                                  cust.balance > 0
-                                    ? "text-rose-700"
-                                    : "text-emerald-700"
-                                }`}
-                              >
-                                {formatMoney(cust.balance)}
-                              </span>
-                              <button
-                                type="button"
-                                title="Send WhatsApp Reminder"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setSelectedCustomerId(cust.id);
-                                  openWhatsAppReminder(cust);
-                                }}
-                                className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
-                              >
-                                💬
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-
-                  <div className="mt-4 grid gap-2 sm:grid-cols-3">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      className="bg-white font-semibold"
-                      onClick={() => {
-                        setTxCustomerId(activeCustomer?.id || "");
-                        setTxDate(getTodayDateStr());
-                        setKhataModalMode("received");
-                      }}
-                    >
-                      Money received (وصولی)
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      className="bg-white font-semibold"
-                      onClick={() => {
-                        setTxCustomerId(activeCustomer?.id || "");
-                        setTxDate(getTodayDateStr());
-                        setKhataModalMode("udhaar");
-                      }}
-                    >
-                      + Udhaar / Bill (ادھار)
-                    </Button>
-                    <Button
-                      type="button"
-                      className="bg-emerald-800 text-white hover:bg-emerald-900"
-                      onClick={() => {
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const defaultId =
+                        activeCustomer?.id || customerAccounts[0]?.id || "";
+                      if (!defaultId) {
                         setNewCustDate(getTodayDateStr());
                         setKhataModalMode("new_customer");
-                      }}
-                    >
-                      + Customer (نیا کھاتہ)
-                    </Button>
-                  </div>
+                        return;
+                      }
+                      setTxCustomerId(defaultId);
+                      setTxDate(getTodayDateStr());
+                      setKhataModalMode("received");
+                    }}
+                    className="rounded-lg border border-emerald-200 bg-[#eef8f3] px-3 py-2.5 text-center text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                  >
+                    ↓ Cash / UPI received
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const defaultId =
+                        activeCustomer?.id || customerAccounts[0]?.id || "";
+                      if (!defaultId) {
+                        setNewCustDate(getTodayDateStr());
+                        setKhataModalMode("new_customer");
+                        return;
+                      }
+                      setTxCustomerId(defaultId);
+                      setTxDate(getTodayDateStr());
+                      setKhataModalMode("udhaar");
+                    }}
+                    className="rounded-lg border border-amber-200 bg-[#fff8eb] px-3 py-2.5 text-center text-xs font-bold text-amber-700 hover:bg-amber-100"
+                  >
+                    ↑ New udhaar
+                  </button>
                 </div>
 
                 {khataModalMode === "new_customer" && (
                   <form
                     onSubmit={handleCreateCustomerKhata}
-                    className="space-y-3 rounded-lg border border-emerald-300 bg-emerald-50/60 p-4"
+                    className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/50 p-4"
                   >
                     <div className="flex items-center justify-between">
-                      <h4 className="text-sm font-bold text-emerald-950">
-                        نیا کسٹمر کھاتہ کھولیں (+ Customer)
-                      </h4>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        + نیا کسٹمر کھاتہ (New Customer)
+                      </h3>
                       <button
                         type="button"
                         onClick={() => setKhataModalMode("none")}
-                        className="text-xs text-slate-600 hover:text-slate-900"
+                        className="text-xs font-semibold text-slate-500 hover:text-slate-800"
                       >
                         ✕ بند کریں
                       </button>
                     </div>
-                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
-                      <Input
-                        value={newCustName}
-                        onChange={(e) => setNewCustName(e.target.value)}
-                        placeholder="کسٹمر کا نام *"
-                        required
-                      />
-                      <Input
-                        value={newCustPhone}
-                        onChange={(e) => setNewCustPhone(e.target.value)}
-                        placeholder="موبائل نمبر (0300...)"
-                      />
-                      <Input
-                        value={newCustAddress}
-                        onChange={(e) => setNewCustAddress(e.target.value)}
-                        placeholder="مکمل ایڈریس"
-                      />
-                      <Input
-                        type="number"
-                        step="any"
-                        value={newCustOpeningUdhaar}
-                        onChange={(e) => setNewCustOpeningUdhaar(e.target.value)}
-                        placeholder="ابتدائی ادھار (Rs)"
-                      />
-                      <Input
-                        type="date"
-                        value={newCustDate}
-                        onChange={(e) => setNewCustDate(e.target.value)}
-                      />
+
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">
+                          کسٹمر کا نام *
+                        </label>
+                        <Input
+                          value={newCustName}
+                          onChange={(e) => setNewCustName(e.target.value)}
+                          placeholder="مثال: طارق محمود"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">
+                          موبائل نمبر (WhatsApp)
+                        </label>
+                        <Input
+                          value={newCustPhone}
+                          onChange={(e) => setNewCustPhone(e.target.value)}
+                          placeholder="0300-1234567"
+                        />
+                      </div>
                     </div>
-                    <div className="flex flex-wrap gap-2">
-                      <Button type="submit">Save Customer Khata</Button>
+
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">
+                          علاقہ / پتہ
+                        </label>
+                        <Input
+                          value={newCustAddress}
+                          onChange={(e) => setNewCustAddress(e.target.value)}
+                          placeholder="علاقہ / مارکیٹ"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">
+                          ابتدائی ادھار (Rs)
+                        </label>
+                        <Input
+                          type="number"
+                          step="any"
+                          value={newCustOpeningUdhaar}
+                          onChange={(e) =>
+                            setNewCustOpeningUdhaar(e.target.value)
+                          }
+                          placeholder="0"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">
+                          تاریخ
+                        </label>
+                        <Input
+                          type="date"
+                          value={newCustDate}
+                          onChange={(e) => setNewCustDate(e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <Button type="submit">Save Customer</Button>
                       <Button
                         type="button"
                         variant="outline"
-                        className="border-emerald-300 bg-white text-emerald-900"
                         onClick={handleSaveAndSendWhatsApp}
                       >
                         💬 Save &amp; Send WhatsApp
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => setKhataModalMode("none")}
+                      >
+                        Cancel
                       </Button>
                     </div>
                   </form>
                 )}
 
-                {(khataModalMode === "received" || khataModalMode === "udhaar") && (
+                {(khataModalMode === "received" ||
+                  khataModalMode === "udhaar") && (
                   <form
                     onSubmit={handleRecordCustomerTx}
-                    className="space-y-3 rounded-lg border border-slate-300 bg-slate-50 p-4"
+                    className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4"
                   >
                     <div className="flex items-center justify-between">
-                      <h4 className="text-sm font-bold text-slate-900">
+                      <h3 className="text-sm font-bold text-slate-900">
                         {khataModalMode === "received"
-                          ? "وصول شدہ رقم درج کریں (Money Received)"
-                          : "نیا ادھار / بل درج کریں (+ Udhaar)"}
-                      </h4>
+                          ? "↓ رقم وصولی درج کریں (Cash / UPI Received)"
+                          : "↑ نیا ادھار درج کریں (New Udhaar)"}
+                      </h3>
                       <button
                         type="button"
                         onClick={() => setKhataModalMode("none")}
-                        className="text-xs text-slate-600 hover:text-slate-900"
+                        className="text-xs font-semibold text-slate-500 hover:text-slate-800"
                       >
                         ✕ بند کریں
                       </button>
                     </div>
-                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
-                      <select
-                        value={txCustomerId || activeCustomer?.id || ""}
-                        onChange={(e) => setTxCustomerId(e.target.value)}
-                        className="rounded-md border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
-                        required
-                      >
-                        {customerAccounts.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.name} ({c.phone || "No #"}) — Bal: {c.balance}
-                          </option>
-                        ))}
-                      </select>
-                      <Input
-                        type="number"
-                        step="any"
-                        value={txAmount}
-                        onChange={(e) => setTxAmount(e.target.value)}
-                        placeholder="رقم (Rs) *"
-                        required
-                      />
+
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">
+                          کسٹمر منتخب کریں
+                        </label>
+                        <select
+                          value={txCustomerId}
+                          onChange={(e) => setTxCustomerId(e.target.value)}
+                          className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                        >
+                          {customerAccounts.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name} ({formatMoney(c.balance)})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">
+                          رقم (Rs) *
+                        </label>
+                        <Input
+                          type="number"
+                          step="any"
+                          value={txAmount}
+                          onChange={(e) => setTxAmount(e.target.value)}
+                          placeholder="0"
+                          required
+                        />
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">
+                          تاریخ
+                        </label>
+                        <Input
+                          type="date"
+                          value={txDate}
+                          onChange={(e) => setTxDate(e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">
+                        تفصیل / نوٹ
+                      </label>
                       <Input
                         value={txNote}
                         onChange={(e) => setTxNote(e.target.value)}
-                        placeholder="تفصیل (مثلاً کیش وصولی / بل #)"
+                        placeholder={
+                          khataModalMode === "received"
+                            ? "کیش یا آن لائن ٹرانسفر کی تفصیل"
+                            : "خریدی گئی اشیاء یا بل کا حوالہ"
+                        }
                       />
-                      <Input
-                        type="date"
-                        value={txDate}
-                        onChange={(e) => setTxDate(e.target.value)}
-                      />
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
                       <Button type="submit">
                         {khataModalMode === "received"
                           ? "Save Received"
                           : "Save Udhaar"}
                       </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => setKhataModalMode("none")}
+                      >
+                        Cancel
+                      </Button>
                     </div>
                   </form>
                 )}
 
-                {activeCustomer && (
-                  <div className="rounded-lg border border-slate-200 bg-white p-4">
-                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
-                      <div>
-                        <h4 className="text-sm font-bold text-slate-900">
-                          تاریخ وار کھاتہ تفصیل: {activeCustomer.name}
-                        </h4>
-                        <p className="text-xs text-slate-500">
-                          موبائل: {activeCustomer.phone || "-"} | ایڈریس:{" "}
-                          {activeCustomer.address || "-"}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="rounded bg-slate-100 px-3 py-1 text-xs font-bold text-slate-900">
-                          بقایا بیلنس: {formatMoney(activeCustomer.balance)}
-                        </span>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          onClick={() => openWhatsAppReminder(activeCustomer)}
+                {filteredCustomers.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500">
+                    ابھی کوئی کسٹمر کھاتہ موجود نہیں ہے۔ نیا کسٹمر بنانے کے لیے{" "}
+                    <strong>+ New customer</strong> دبائیں۔
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
+                    {filteredCustomers.map((cust) => {
+                      const isSelected = activeCustomer?.id === cust.id;
+                      return (
+                        <div
+                          key={cust.id}
+                          onClick={() => setSelectedCustomerId(cust.id)}
+                          className={`flex cursor-pointer items-center justify-between gap-3 px-4 py-3 transition ${
+                            isSelected ? "bg-slate-50" : "hover:bg-slate-50/60"
+                          }`}
                         >
-                          💬 WhatsApp Reminder
-                        </Button>
-                      </div>
-                    </div>
+                          <div className="flex items-center gap-3">
+                            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-slate-200 text-xs font-bold text-slate-700">
+                              {getInitials(cust.name)}
+                            </div>
+                            <div>
+                              <p className="text-sm font-bold text-slate-900">
+                                {cust.name}
+                              </p>
+                              <p className="text-xs text-slate-500">
+                                {cust.phone || "No phone"} • {cust.lastDate}
+                              </p>
+                            </div>
+                          </div>
 
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-sm">
-                        <thead>
-                          <tr className="border-b border-slate-200 text-xs uppercase text-slate-500">
-                            <th className="py-2 pr-3">Date / Time</th>
-                            <th className="py-2 pr-3">تفصیل (Note)</th>
-                            <th className="py-2 pr-3">ادھار (Given)</th>
-                            <th className="py-2 pr-3">وصول (Received)</th>
-                            <th className="py-2">بقایا (Balance)</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {activeCustomer.transactions.length === 0 ? (
-                            <tr>
-                              <td
-                                colSpan={5}
-                                className="py-3 text-center text-xs text-slate-500"
-                              >
-                                ابھی تک اس کسٹمر کا کوئی لین دین درج نہیں ہے۔
-                              </td>
-                            </tr>
-                          ) : (
-                            activeCustomer.transactions.map((tx) => (
-                              <tr key={tx.id} className="border-b border-slate-100">
-                                <td className="py-2 pr-3 text-xs">
-                                  {tx.date} {tx.time}
-                                </td>
-                                <td className="py-2 pr-3">{tx.note}</td>
-                                <td className="py-2 pr-3 text-rose-700">
-                                  {tx.type === "udhaar"
-                                    ? formatMoney(tx.amount)
-                                    : "-"}
-                                </td>
-                                <td className="py-2 pr-3 text-emerald-700">
-                                  {tx.type === "received"
-                                    ? formatMoney(tx.amount)
-                                    : "-"}
-                                </td>
-                                <td className="py-2 font-semibold">
-                                  {formatMoney(tx.balanceAfter)}
-                                </td>
-                              </tr>
-                            ))
-                          )}
-                        </tbody>
-                      </table>
+                          <div className="flex items-center gap-3">
+                            <div className="text-right">
+                              <p className="text-sm font-bold text-amber-700">
+                                {formatMoney(cust.balance)}
+                              </p>
+                              <p className="text-[11px] font-medium text-amber-600">
+                                To collect
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openWhatsAppReminder(cust);
+                              }}
+                              title="Send WhatsApp Reminder"
+                              className="flex h-9 w-9 items-center justify-center rounded-lg border border-rose-200 bg-[#f9ecea] text-base text-rose-700 hover:bg-rose-100"
+                            >
+                              💬
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {activeCustomer && activeCustomer.transactions.length > 0 && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+                    <div className="mb-2 flex items-center justify-between">
+                      <p className="text-xs font-bold text-slate-800">
+                        {activeCustomer.name} — لین دین کی تفصیل (
+                        {activeCustomer.transactions.length})
+                      </p>
+                      <span className="text-xs font-semibold text-amber-700">
+                        موجودہ بقایا: {formatMoney(activeCustomer.balance)}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5 text-xs">
+                      {activeCustomer.transactions.map((tx) => (
+                        <div
+                          key={tx.id}
+                          className="flex items-center justify-between rounded border border-slate-200 bg-white px-3 py-2"
+                        >
+                          <div>
+                            <span
+                              className={`font-bold ${
+                                tx.type === "received"
+                                  ? "text-emerald-700"
+                                  : "text-amber-700"
+                              }`}
+                            >
+                              {tx.type === "received" ? "↓ وصول" : "↑ ادھار"}
+                            </span>{" "}
+                            <span className="text-slate-700">{tx.note}</span>
+                            <span className="ml-2 text-[11px] text-slate-400">
+                              {tx.date} {tx.time}
+                            </span>
+                          </div>
+                          <div className="text-right">
+                            <span className="font-bold text-slate-900">
+                              {formatMoney(tx.amount)}
+                            </span>
+                            <span className="ml-2 text-[11px] text-slate-500">
+                              Bal: {formatMoney(tx.balanceAfter)}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   </div>
                 )}
