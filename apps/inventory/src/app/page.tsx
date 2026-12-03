@@ -28,6 +28,7 @@ const LAST_BILL_IMAGE_BASE_KEY = "pos:lastScannedBillImage:v1";
 const MIDNIGHT_ROLLOVER_INTERVAL_MS = 15000;
 const SALES_SYNC_POLL_MS = 4000;
 const DEFAULT_PAGE_SIZE = 10;
+const BILL_SCAN_TIMEOUT_MS = 60000;
 
 type DeviceChannel = "USB" | "Bluetooth" | "Barcode" | "Keyboard";
 type KhataEntryType = "expense" | "khata" | "cash_in";
@@ -2034,7 +2035,10 @@ export default function InventoryPage() {
     );
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 25000);
+    const timeoutId = window.setTimeout(
+      () => controller.abort(),
+      BILL_SCAN_TIMEOUT_MS
+    );
 
     try {
       const formData = new FormData();
@@ -2111,15 +2115,21 @@ export default function InventoryPage() {
       stopCamera();
       setScanDiagnostic(`HTTP 200 (Empty items): ${rawText.slice(0, 180)}`);
       setError(
-        "بل کی تصویر محفوظ ہے، لیکن آئٹم واضح نہیں پڑھی جا سکی — آپ دوبارہ اسکین کر سکتے ہیں یا نام لکھ کر سیو کر سکتے ہیں۔"
+        "بل کی تصویر محفوظ ہے، لیکن آئٹمز واضح نہیں پڑھی جا سکیں — آپ دوبارہ اسکین کر سکتے ہیں یا آئٹم کا نام اور ریٹ لکھ کر Save to STOCK دبا دیں۔"
       );
       document.getElementById("manual-item-input")?.focus();
     } catch (err) {
       console.error("Wholesale scan error:", err);
       stopCamera();
+      const errName = err instanceof Error ? err.name : "";
+      const errMsg = err instanceof Error ? err.message.toLowerCase() : "";
       const is502OrTimeout =
-        err instanceof Error &&
-        (err.message === "HTTP_502" || err.name === "AbortError");
+        errMsg.includes("http_502") ||
+        errName === "AbortError" ||
+        errName === "TimeoutError" ||
+        errMsg.includes("aborted") ||
+        errMsg.includes("timeout");
+
       setScanDiagnostic((prev) =>
         prev
           ? prev
@@ -2129,14 +2139,14 @@ export default function InventoryPage() {
       );
       if (is502OrTimeout) {
         setError(
-          "اسکین سرور عارضی طور پر مصروف ہے — دوبارہ اسکین کریں یا آئٹم کا نام اور ریٹ لکھ کر Save to STOCK دبا دیں۔"
+          "اسکین سرور عارضی طور پر مصروف ہے — نیچے تصویر سے 'دوبارہ اسکین کریں' دبا دیں یا آئٹم کا نام اور ریٹ لکھ کر Save to STOCK دبا دیں۔"
         );
         document.getElementById("manual-item-input")?.focus();
       } else {
         setError(
           `❌ اسکین رسپانس میں خرابی (${
             err instanceof Error ? err.message : "نامعلوم"
-          }) — دوبارہ اسکین کریں یا تفصیل براہِ راست لکھ کر سیو کریں۔`
+          }) — دوبارہ اسکین کریں یا تفصیل براہِ راست لکھ کر Save to STOCK دبا دیں۔`
         );
       }
     } finally {
@@ -2149,16 +2159,21 @@ export default function InventoryPage() {
     if (!videoRef.current || scanningPhoto) return;
 
     const video = videoRef.current;
+    const rawW = video.videoWidth || 1280;
+    const rawH = video.videoHeight || 720;
+    const maxW = 1024;
+    const scale = rawW > maxW ? maxW / rawW : 1;
+
     const canvas = canvasRef.current || document.createElement("canvas");
-    canvas.width = video.videoWidth || 1280;
-    canvas.height = video.videoHeight || 720;
+    canvas.width = Math.round(rawW * scale);
+    canvas.height = Math.round(rawH * scale);
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
     try {
-      const capturedDataUrl = canvas.toDataURL("image/jpeg", 0.82);
+      const capturedDataUrl = canvas.toDataURL("image/jpeg", 0.65);
       persistBillImageDataUrl(capturedDataUrl);
     } catch {}
 
@@ -2172,7 +2187,7 @@ export default function InventoryPage() {
         await scanBillBlobWithWebhook(blob);
       },
       "image/jpeg",
-      0.82
+      0.65
     );
   }
 
@@ -2890,7 +2905,10 @@ export default function InventoryPage() {
             </form>
 
             {savedBillImage && (
-              <div dir="rtl" className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-right">
+              <div
+                dir="rtl"
+                className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-right"
+              >
                 <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                   <span className="font-semibold">
                     موجودہ بل کی تصویر (اسکین ہوتے ہی آئٹمز STOCK میں ایڈ ہو جاتی ہیں)
